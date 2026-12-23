@@ -25,6 +25,7 @@ use mokosh_protocol::reliability::ReliabilityMode;
 use mokosh_protocol::{CodecType, Envelope, GameMessage, ReliabilityConfig};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 const WINDOW_WIDTH: u32 = 800;
@@ -78,7 +79,7 @@ fn main() {
     // The reliability layer needs the `Client` event loop running so it ACKs the
     // server's reliable HELLO_OK (otherwise the server drops us). We drive
     // `Client::run` and forward game messages via `game_messages_tx`.
-    let (handle, game_state_rx) = rt.block_on(async {
+    let (handle, game_state_rx, session_id) = rt.block_on(async {
         println!("🔌 Connecting (UDP + reliability) to {SERVER_ADDR}...");
 
         let (from_transport_tx, from_transport_rx) = mpsc::channel(100);
@@ -121,11 +122,21 @@ fn main() {
         // rather than cloning the raw transport channel. `Client::run` consumes
         // the client, so grab the handle first.
         let handle = client.handle();
+        let mut connected = client.subscribe_connected();
         client.connect().await.expect("Failed to send HELLO");
         println!("📤 Sent HELLO; running client event loop");
         tokio::spawn(async move { client.run().await });
 
-        (handle, game_rx)
+        // The session id tells our own player apart from the others.
+        let hello =
+            tokio::time::timeout(Duration::from_secs(5), connected.wait_for(Option::is_some))
+                .await
+                .expect("Server did not answer")
+                .expect("Connection closed")
+                .clone()
+                .unwrap();
+
+        (handle, game_rx, hello.session_id)
     });
 
     // `rt` stays in scope for the whole run, keeping the spawned tasks alive.
@@ -143,7 +154,7 @@ fn main() {
             game_state_rx: Arc::new(tokio::sync::Mutex::new(game_state_rx)),
         })
         .insert_resource(GameEntities::default())
-        .insert_resource(LocalSessionId(String::new()))
+        .insert_resource(LocalSessionId(session_id))
         .add_systems(Startup, setup_system)
         .add_systems(Update, (input_system, network_receive_system).chain())
         .run();
@@ -213,7 +224,7 @@ fn input_system(keyboard: Res<ButtonInput<KeyCode>>, net: Res<NetworkClient>) {
 fn network_receive_system(
     net: Res<NetworkClient>,
     mut game_entities: ResMut<GameEntities>,
-    mut local_session: ResMut<LocalSessionId>,
+    local_session: Res<LocalSessionId>,
     mut commands: Commands,
     mut player_query: Query<(&PlayerEntity, &mut Transform)>,
     mut box_query: Query<(&BoxEntity, &mut Transform), Without<PlayerEntity>>,
@@ -232,7 +243,7 @@ fn network_receive_system(
                                     WINDOW_HEIGHT as f32 - (player_state.position.y + 16.0);
                             }
                         } else {
-                            let is_local = game_entities.players.is_empty();
+                            let is_local = player_state.id == local_session.0;
                             let color = if is_local {
                                 Color::srgb(0.2, 0.6, 1.0)
                             } else {
@@ -255,7 +266,6 @@ fn network_receive_system(
 
                             if is_local {
                                 entity_cmd.insert(LocalPlayerMarker);
-                                local_session.0 = player_state.id.clone();
                             }
 
                             let entity = entity_cmd.id();

@@ -223,11 +223,13 @@ impl PlatformerSimulation {
 
     pub fn add_player(&mut self, player_id: impl Into<PlayerId>) {
         let player_id = player_id.into();
+        // Spread spawn points so that players do not hide each other.
+        let slot = (self.players.len() % 4) as f32;
         self.players.insert(
             player_id,
             PlayerData {
                 player_id,
-                position: Vec2::new(100.0, 300.0),
+                position: Vec2::new(100.0 + slot * 40.0, 300.0),
                 velocity: Vec2::zero(),
                 on_ground: false,
             },

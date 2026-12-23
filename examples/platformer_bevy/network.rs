@@ -227,7 +227,7 @@ pub fn send_player_input(
 pub fn network_receive_system(
     net: Option<Res<NetworkClient>>,
     mut game_entities: ResMut<GameEntities>,
-    mut local_session: ResMut<LocalSessionId>,
+    local_session: Res<LocalSessionId>,
     mut commands: Commands,
     mut player_query: Query<(&PlayerEntity, &mut Transform)>,
     mut box_query: Query<(&BoxEntity, &mut Transform), Without<PlayerEntity>>,
@@ -257,7 +257,7 @@ pub fn network_receive_system(
                                                 - (player_state.position.y + 16.0);
                                         }
                                     } else {
-                                        let is_local = game_entities.players.is_empty();
+                                        let is_local = player_state.id == local_session.0;
                                         let color = if is_local {
                                             Color::srgb(0.2, 0.6, 1.0)
                                         } else {
@@ -283,7 +283,6 @@ pub fn network_receive_system(
 
                                         if is_local {
                                             entity_cmd.insert(crate::LocalPlayerMarker);
-                                            local_session.0 = player_state.id.clone();
                                         }
 
                                         let entity = entity_cmd.id();
