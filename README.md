@@ -44,7 +44,8 @@ This program runs a server and a client together. Copy it into `src/main.rs`, an
 use kudel::client::transport::{websocket::WebSocketClient, Transport};
 use kudel::client::Client;
 use kudel::protocol::{CodecType, ReliabilityMode};
-use kudel::server::{transport::websocket::WebSocketServer, GameEvent, Server};
+use kudel::server::transport::{websocket::WebSocketServer, ServerTransport};
+use kudel::server::{GameEvent, Server};
 use kudel_protocol_derive::GameMessage;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
@@ -64,14 +65,12 @@ struct World {
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-async fn server(ready: oneshot::Sender<()>) -> Result {
+async fn server(ready: oneshot::Sender<std::net::SocketAddr>) -> Result {
     // Two channels connect the transport to the event loop.
-    let (incoming_tx, incoming_rx) = mpsc::channel(100);
-    let (outgoing_tx, outgoing_rx) = mpsc::channel(100);
-    let transport = WebSocketServer::new("127.0.0.1:8080".parse()?);
-    tokio::spawn(transport.run(incoming_tx, outgoing_rx, Some(ready)));
+    let transport = WebSocketServer::new("127.0.0.1:8080".parse()?).with_ready(ready);
+    let (incoming, outgoing, _task) = transport.start();
 
-    let mut server = Server::new(incoming_rx, outgoing_tx);
+    let mut server = Server::new(incoming, outgoing);
     let mut world = World { x: 0.0 };
     loop {
         match server.tick().await? {

@@ -5,13 +5,15 @@
 //! ids rather than by address, so a client that changes networks keeps it.
 
 use super::admission::{SessionAdmissionLimiter, SessionRateLimitConfig};
-use kudel_protocol::messages::{routes, Disconnect, DisconnectReason};
+use super::ServerTransport;
+use async_trait::async_trait;
 use kudel_protocol::quic::{
     drive, server_config, CertificateFingerprint, QuicConfig, QuicError, QuicIdentity, QuicSide,
     MAX_CLOSE_TIME,
 };
 use kudel_protocol::{
-    Envelope, EnvelopeFlags, SessionEnvelope, SessionId, CURRENT_PROTOCOL_VERSION,
+    CloseReason, Envelope, PeerIdentity, SessionEnvelope, SessionId, TransportCommand,
+    TransportEvent,
 };
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -84,12 +86,17 @@ impl QuicServer {
     pub fn fingerprint(&self) -> CertificateFingerprint {
         self.identity.fingerprint()
     }
+}
+
+#[async_trait]
+impl ServerTransport for QuicServer {
+    type Error = QuicServerError;
 
     /// Runs until the event loop drops its outgoing channel.
-    pub async fn run(
+    async fn run(
         self,
-        incoming_tx: mpsc::Sender<SessionEnvelope>,
-        mut outgoing_rx: mpsc::Receiver<SessionEnvelope>,
+        incoming_tx: mpsc::Sender<TransportEvent>,
+        mut outgoing_rx: mpsc::Receiver<TransportCommand>,
     ) -> Result<(), QuicServerError> {
         tracing::info!(addr = ?self.endpoint.local_addr(), "QUIC server listening");
         let config = Arc::new(self.config);
@@ -131,24 +138,23 @@ impl QuicServer {
                     }
                 }
                 message = outgoing_rx.recv() => {
-                    let Some(SessionEnvelope { session_id, envelope, .. }) = message else {
-                        break;
+                    let SessionEnvelope { session_id, envelope, .. } = match message {
+                        None => break,
+                        Some(TransportCommand::Send(message)) => message,
+                        Some(TransportCommand::Close(session_id)) => {
+                            // The connection sends what is queued, then ends.
+                            clients.remove(&session_id);
+                            continue;
+                        }
                     };
                     let Some(client) = clients.get(&session_id) else {
                         tracing::debug!(session = %session_id, "Cannot route envelope: not connected");
                         continue;
                     };
-                    let last = envelope.route_id == routes::DISCONNECT;
                     // Never wait here: one slow client must not stall the others.
-                    match client.outgoing.try_send(envelope) {
-                        Ok(()) if !last => {}
-                        Ok(()) => {
-                            clients.remove(&session_id);
-                        }
-                        Err(_) => {
-                            client.overloaded.notify_one();
-                            clients.remove(&session_id);
-                        }
+                    if client.outgoing.try_send(envelope).is_err() {
+                        client.overloaded.notify_one();
+                        clients.remove(&session_id);
                     }
                 }
             }
@@ -169,7 +175,7 @@ async fn serve(
     incoming: quinn::Incoming,
     session_id: SessionId,
     config: &QuicConfig,
-    incoming_tx: mpsc::Sender<SessionEnvelope>,
+    incoming_tx: mpsc::Sender<TransportEvent>,
     outgoing_rx: mpsc::Receiver<Envelope>,
     overloaded: Arc<Notify>,
 ) {
@@ -187,10 +193,20 @@ async fn serve(
     };
     tracing::info!(%peer, session = %session_id, "QUIC connection established");
 
-    let wrap = |envelope| SessionEnvelope {
+    let opened = TransportEvent::Opened {
         session_id,
-        envelope,
-        protected: true,
+        identity: PeerIdentity::Anonymous,
+    };
+    if incoming_tx.send(opened).await.is_err() {
+        return;
+    }
+
+    let wrap = |envelope| {
+        TransportEvent::Message(SessionEnvelope {
+            session_id,
+            envelope,
+            protected: true,
+        })
     };
     let result = tokio::select! {
         result = drive(&conn, QuicSide::Server, config, &incoming_tx, outgoing_rx, wrap) => result,
@@ -199,43 +215,25 @@ async fn serve(
     let reason = match &result {
         Ok(()) => {
             conn.close(0u32.into(), b"");
-            DisconnectReason::Timeout
+            CloseReason::Lost("closed without DISCONNECT".to_string())
         }
         Err(error) => {
             tracing::info!(%peer, session = %session_id, %error, "QUIC connection failed");
             conn.close(error.close_code(), error.to_string().as_bytes());
             match error {
-                QuicError::Overloaded => DisconnectReason::Overloaded,
+                QuicError::Overloaded => CloseReason::Overloaded,
                 QuicError::Protocol(_) | QuicError::EnvelopeTooLarge { .. } => {
-                    DisconnectReason::ProtocolViolation
+                    CloseReason::ProtocolViolation(error.to_string())
                 }
-                _ => DisconnectReason::Timeout,
+                _ => CloseReason::Lost(error.to_string()),
             }
         }
     };
 
-    // Tell the event loop the session is over. It ignores this if a DISCONNECT
-    // already ended the session. Losing the connection counts as `Timeout`, not
-    // as a request to leave, so that a guest can still resume.
-    let disconnect = Disconnect {
-        reason,
-        message: "QUIC connection closed".to_string(),
-    };
-    match config.control_codec.encode(&disconnect) {
-        Ok(payload) => {
-            let envelope = Envelope::new_simple(
-                CURRENT_PROTOCOL_VERSION,
-                config.control_codec.id(),
-                0,
-                routes::DISCONNECT,
-                0,
-                EnvelopeFlags::RELIABLE,
-                payload,
-            );
-            let _ = incoming_tx.send(wrap(envelope)).await;
-        }
-        Err(error) => tracing::error!(%error, "Failed to encode DISCONNECT"),
-    }
+    // Ignored if a DISCONNECT already ended the session.
+    let _ = incoming_tx
+        .send(TransportEvent::Closed { session_id, reason })
+        .await;
 }
 
 /// QUIC server errors

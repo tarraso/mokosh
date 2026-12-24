@@ -4,7 +4,8 @@ use kudel_client::Client;
 use kudel_protocol::{
     compression::{Compressor, Lz4Compressor, NoCompressor, ZstdCompressor},
     encryption::{ChaCha20Poly1305Encryptor, Encryptor, NoEncryptor},
-    CodecType, EnvelopeFlags, ReliabilityMode, SessionEnvelope, SessionId,
+    CodecType, EnvelopeFlags, ReliabilityMode, SessionEnvelope, SessionId, TransportCommand,
+    TransportEvent,
 };
 use kudel_protocol_derive::GameMessage;
 use kudel_server::{GameEvent, Server, ServerConfig};
@@ -170,17 +171,26 @@ where
     let (to_client, client_in) = mpsc::channel(16);
     let (client_out, mut from_client) = mpsc::channel(16);
     let (to_server, server_in) = mpsc::channel(16);
-    let (server_out, mut from_server) = mpsc::channel::<SessionEnvelope>(16);
+    let (server_out, mut from_server) = mpsc::channel::<TransportCommand>(16);
+    let opened = TransportEvent::Opened {
+        session_id: session,
+        identity: Default::default(),
+    };
+    to_server.send(opened).await.unwrap();
     tokio::spawn(async move {
         while let Some(envelope) = from_client.recv().await {
             let _ = to_server
-                .send(SessionEnvelope::new(session, envelope))
+                .send(TransportEvent::Message(SessionEnvelope::new(
+                    session, envelope,
+                )))
                 .await;
         }
     });
     tokio::spawn(async move {
         while let Some(message) = from_server.recv().await {
-            let _ = to_client.send(message.envelope).await;
+            if let TransportCommand::Send(message) = message {
+                let _ = to_client.send(message.envelope).await;
+            }
         }
     });
 

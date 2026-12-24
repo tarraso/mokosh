@@ -6,10 +6,9 @@
 //! - Single-player games where the server runs in the same process
 //! - Development and debugging
 
-use super::Transport;
 use crate::compat::mpsc;
+use crate::{Envelope, Transport};
 use async_trait::async_trait;
-use kudel_protocol::Envelope;
 
 /// In-memory client transport that communicates via channels
 ///
@@ -21,7 +20,7 @@ use kudel_protocol::Envelope;
 /// ```no_run
 /// # #[cfg(feature = "native")]
 /// # fn native_example() {
-/// use kudel_client::transport::memory::MemoryTransport;
+/// use kudel_protocol::memory::MemoryTransport;
 /// use tokio::sync::mpsc;
 ///
 /// let (to_peer_tx, to_peer_rx) = mpsc::channel(100);
@@ -62,7 +61,7 @@ impl MemoryTransport {
     /// # Example
     ///
     /// ```
-    /// use kudel_client::transport::memory::MemoryTransport;
+    /// use kudel_protocol::memory::MemoryTransport;
     ///
     /// let (client_transport, server_transport) = MemoryTransport::create_pair(100);
     /// ```
@@ -83,6 +82,11 @@ impl MemoryTransport {
 impl Transport for MemoryTransport {
     type Error = MemoryTransportError;
 
+    /// Messages never leave the process.
+    fn protected(&self) -> bool {
+        true
+    }
+
     async fn run(
         mut self,
         incoming_tx: mpsc::Sender<Envelope>,
@@ -91,21 +95,23 @@ impl Transport for MemoryTransport {
         loop {
             tokio::select! {
                 // Receive from peer, forward to event loop
-                Some(envelope) = self.from_peer.recv() => {
+                envelope = self.from_peer.recv() => {
+                    let Some(envelope) = envelope else {
+                        break; // Peer is gone
+                    };
                     if incoming_tx.send(envelope).await.is_err() {
                         break; // Event loop dropped receiver
                     }
                 }
 
                 // Receive from event loop, forward to peer
-                Some(envelope) = outgoing_rx.recv() => {
+                envelope = outgoing_rx.recv() => {
+                    let Some(envelope) = envelope else {
+                        break; // Event loop is gone
+                    };
                     if self.to_peer.send(envelope).await.is_err() {
                         break; // Peer dropped receiver
                     }
-                }
-
-                else => {
-                    break;
                 }
             }
         }
@@ -119,6 +125,11 @@ impl Transport for MemoryTransport {
 #[async_trait(?Send)]
 impl Transport for MemoryTransport {
     type Error = MemoryTransportError;
+
+    /// Messages never leave the process.
+    fn protected(&self) -> bool {
+        true
+    }
 
     async fn run(
         mut self,
@@ -167,8 +178,8 @@ pub enum MemoryTransportError {
 #[cfg(all(test, feature = "native", not(feature = "wasm")))]
 mod tests {
     use super::*;
+    use crate::EnvelopeFlags;
     use bytes::Bytes;
-    use kudel_protocol::EnvelopeFlags;
 
     #[tokio::test]
     async fn test_memory_transport_sends_to_peer() {

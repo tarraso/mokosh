@@ -14,6 +14,7 @@
 
 use kudel_examples_shared::platformer::{PlatformerSimulation, PlayerInput, Simulation};
 use kudel_server::transport::websocket::WebSocketServer;
+use kudel_server::transport::ServerTransport;
 use kudel_server::{GameEvent, Server};
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -43,7 +44,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let transport = WebSocketServer::new(addr);
     tokio::spawn(async move {
         if let Err(e) = transport
-            .run(incoming_tx, outgoing_rx, Some(ready_tx))
+            .with_ready(ready_tx)
+            .run(incoming_tx, outgoing_rx)
             .await
         {
             eprintln!("❌ Transport error: {}", e);

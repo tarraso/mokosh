@@ -23,6 +23,7 @@ use kudel_protocol::{
     resume::ResumeSnapshot, CodecType, GameMessage, ReliabilityConfig, ReliabilityMode,
 };
 use kudel_server::transport::quic::QuicServer;
+use kudel_server::transport::ServerTransport;
 use kudel_server::{GameEvent, Server, ServerConfig};
 use std::io::Write;
 use std::net::SocketAddr;

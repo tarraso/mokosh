@@ -17,11 +17,12 @@ use kudel_protocol::messages::{
 };
 use kudel_protocol::{
     CodecType, Envelope, EnvelopeFlags, ReliabilityConfig, ReliabilityMode, SessionEnvelope,
-    SessionId, UdpAddressChallenge, UdpAddressResponse, CURRENT_PROTOCOL_VERSION,
+    SessionId, TransportCommand, UdpAddressChallenge, UdpAddressResponse, CURRENT_PROTOCOL_VERSION,
 };
 use kudel_protocol_derive::GameMessage;
 use kudel_server::transport::udp::{UdpServer, UdpSessionRateLimitConfig};
 use kudel_server::transport::ReliableServerLink;
+use kudel_server::transport::ServerTransport;
 use kudel_server::{GameEvent, Server, ServerConfig};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -121,7 +122,7 @@ fn probe_envelope(route_id: u16) -> Envelope {
 struct RawUdpHarness {
     server_addr: std::net::SocketAddr,
     event_rx: mpsc::Receiver<GameEvent>,
-    transport_probe_tx: mpsc::Sender<SessionEnvelope>,
+    transport_probe_tx: mpsc::Sender<TransportCommand>,
     server_task: tokio::task::JoinHandle<()>,
     transport_task: tokio::task::JoinHandle<()>,
 }
@@ -151,7 +152,8 @@ async fn spawn_raw_udp_harness(
         let _ = UdpServer::new(server_addr)
             .require_encryption(false)
             .with_session_rate_limit(udp_config)
-            .run(t_in_tx, t_out_rx, Some(ready_tx))
+            .with_ready(ready_tx)
+            .run(t_in_tx, t_out_rx)
             .await;
     });
     ready_rx.await.expect("UDP server failed to start");
@@ -307,7 +309,8 @@ async fn udp_reliable_ordered_end_to_end() {
     let server_transport = UdpServer::new(server_addr).require_encryption(false);
     let transport_task = tokio::spawn(async move {
         let _ = server_transport
-            .run(t_in_tx, t_out_rx, Some(ready_tx))
+            .with_ready(ready_tx)
+            .run(t_in_tx, t_out_rx)
             .await;
     });
     ready_rx.await.expect("UDP server failed to start");
@@ -443,7 +446,8 @@ async fn udp_encrypted_reliable_end_to_end() {
         .require_encryption(true);
     let transport_task = tokio::spawn(async move {
         let _ = server_transport
-            .run(t_in_tx, t_out_rx, Some(ready_tx))
+            .with_ready(ready_tx)
+            .run(t_in_tx, t_out_rx)
             .await;
     });
     ready_rx.await.expect("UDP server failed to start");
@@ -573,7 +577,8 @@ async fn udp_client_handle_reliable_to_server() {
     let server_transport = UdpServer::new(server_addr).require_encryption(false);
     let transport_task = tokio::spawn(async move {
         let _ = server_transport
-            .run(t_in_tx, t_out_rx, Some(ready_tx))
+            .with_ready(ready_tx)
+            .run(t_in_tx, t_out_rx)
             .await;
     });
     ready_rx.await.expect("UDP server failed to start");
@@ -730,10 +735,10 @@ async fn udp_connection_timeout_reclaims_transport_and_reliability_session() {
     const STALE_PROBE_ROUTE: u16 = 321;
     harness
         .transport_probe_tx
-        .send(SessionEnvelope::new(
+        .send(TransportCommand::Send(SessionEnvelope::new(
             old_session,
             probe_envelope(STALE_PROBE_ROUTE),
-        ))
+        )))
         .await
         .unwrap();
     assert_route_absent(&client, STALE_PROBE_ROUTE, Duration::from_millis(150)).await;

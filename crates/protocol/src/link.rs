@@ -12,7 +12,7 @@
 //! ```
 //!
 //! The client (single peer, bare `Envelope`) and the server (per-session,
-//! `SessionEnvelope`, plus an "established" handshake gate) differ only in *how a
+//! plus an "established" handshake gate) differ only in *how a
 //! message maps to a peer's pipe*. [`PeerSet`] abstracts exactly that, so the one
 //! [`Bridge`] loop drives both — see `ReliableLink` (client) and
 //! `ReliableServerLink` (server).
@@ -29,23 +29,27 @@ use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 
 /// Abstracts the reliability state a [`Bridge`] manages: a **single peer**
-/// (client) vs a **per-session map** (server). Implementors map the wire message
-/// type ([`Msg`](PeerSet::Msg)) to a peer [`Key`](PeerSet::Key) + [`Envelope`],
-/// resolve/drop per-peer [`ReliablePipe`]s, and (server only) gate inbound game
-/// traffic on the handshake.
+/// (client) vs a **per-session map** (server). Implementors map the channel items
+/// to a peer [`Key`](PeerSet::Key) + [`Envelope`], resolve/drop per-peer
+/// [`ReliablePipe`]s, and (server only) gate inbound game traffic on the handshake.
 pub trait PeerSet: Send + 'static {
-    /// Message carried on the app/network channels (`Envelope` or `SessionEnvelope`).
-    type Msg: Send + 'static;
+    /// Item flowing from the network to the app (`Envelope` or `TransportEvent`).
+    type In: Send + 'static;
+    /// Item flowing from the app to the network (`Envelope` or `TransportCommand`).
+    type Out: Send + 'static;
     /// Peer key (`()` for a single peer, `SessionId` for the server).
     type Key: Copy;
 
-    /// Splits an incoming message into its peer key and envelope.
-    fn split(msg: Self::Msg) -> (Self::Key, Envelope);
-    /// Rebuilds an outgoing message from a peer key and envelope.
-    fn join(key: Self::Key, env: Envelope) -> Self::Msg;
+    /// Takes the envelope out of an inbound item. An item that opens or closes a
+    /// connection is applied to the peer set and returned to be passed on as is.
+    fn split_in(&mut self, item: Self::In) -> Result<(Self::Key, Envelope), Self::In>;
+    /// Same as [`split_in`](PeerSet::split_in) for outbound items.
+    fn split_out(&mut self, item: Self::Out) -> Result<(Self::Key, Envelope), Self::Out>;
+    fn join_in(key: Self::Key, env: Envelope) -> Self::In;
+    fn join_out(key: Self::Key, env: Envelope) -> Self::Out;
 
-    /// Returns the pipe for `key`, creating it on demand.
-    fn pipe_mut(&mut self, key: Self::Key) -> &mut ReliablePipe;
+    /// Returns the pipe for `key`, or `None` if that connection is not open.
+    fn pipe_mut(&mut self, key: Self::Key) -> Option<&mut ReliablePipe>;
     /// Drops a peer's reliability state. No-op for a single peer.
     fn remove(&mut self, key: Self::Key);
     /// Invokes `f` for every live pipe (used by the retransmit/ACK tick).
@@ -68,9 +72,9 @@ pub trait PeerSet: Send + 'static {
 pub struct Bridge<P: PeerSet> {
     peers: P,
     /// → app (event loop).
-    app_in_tx: mpsc::Sender<P::Msg>,
+    app_in_tx: mpsc::Sender<P::In>,
     /// → network (inner transport / transport).
-    net_out_tx: mpsc::Sender<P::Msg>,
+    net_out_tx: mpsc::Sender<P::Out>,
     control_codec: CodecType,
     default_ttl: Duration,
     retransmit_tick: Duration,
@@ -82,8 +86,8 @@ impl<P: PeerSet> Bridge<P> {
     /// sends to the wrapped transport.
     pub fn new(
         peers: P,
-        app_in_tx: mpsc::Sender<P::Msg>,
-        net_out_tx: mpsc::Sender<P::Msg>,
+        app_in_tx: mpsc::Sender<P::In>,
+        net_out_tx: mpsc::Sender<P::Out>,
         cfg: &ReliabilityConfig,
         control_codec: CodecType,
         retransmit_tick: Duration,
@@ -103,8 +107,8 @@ impl<P: PeerSet> Bridge<P> {
     /// sends; `net_in_rx` carries envelopes received from the network.
     pub async fn run(
         mut self,
-        mut app_out_rx: mpsc::Receiver<P::Msg>,
-        mut net_in_rx: mpsc::Receiver<P::Msg>,
+        mut app_out_rx: mpsc::Receiver<P::Out>,
+        mut net_in_rx: mpsc::Receiver<P::In>,
     ) {
         let mut timer = tokio::time::interval(self.retransmit_tick);
         loop {
@@ -116,6 +120,10 @@ impl<P: PeerSet> Bridge<P> {
                 maybe = net_in_rx.recv() => {
                     let Some(msg) = maybe else { break; };
                     if self.on_inbound(msg).await.is_break() {
+                        // The app is gone, but its last messages must still go out.
+                        while let Ok(msg) = app_out_rx.try_recv() {
+                            self.on_app_outgoing(msg).await;
+                        }
                         break;
                     }
                 }
@@ -128,25 +136,31 @@ impl<P: PeerSet> Bridge<P> {
 
     /// App → network: stamp (assign seq + track), forward; a full window tells the
     /// app to tear down (`Overloaded`).
-    async fn on_app_outgoing(&mut self, msg: P::Msg) {
-        let (key, mut env) = P::split(msg);
+    async fn on_app_outgoing(&mut self, msg: P::Out) {
+        let (key, mut env) = match self.peers.split_out(msg) {
+            Ok(message) => message,
+            Err(other) => {
+                let _ = self.net_out_tx.send(other).await;
+                return;
+            }
+        };
         let now = now_ms(self.epoch);
         let mode = ReliabilityMode::from_flags(env.flags);
         let is_disconnect = env.route_id == routes::DISCONNECT;
 
         if is_disconnect {
-            let _ = self.net_out_tx.send(P::join(key, env)).await;
+            let _ = self.net_out_tx.send(P::join_out(key, env)).await;
             self.peers.remove(key);
             return;
         }
 
-        match self
-            .peers
-            .pipe_mut(key)
-            .stamp_outgoing(&mut env, mode, self.default_ttl, now)
-        {
+        let Some(pipe) = self.peers.pipe_mut(key) else {
+            // The rejection of a client that is already gone, for example.
+            return;
+        };
+        match pipe.stamp_outgoing(&mut env, mode, self.default_ttl, now) {
             Ok(()) => {
-                let _ = self.net_out_tx.send(P::join(key, env)).await;
+                let _ = self.net_out_tx.send(P::join_out(key, env)).await;
             }
             Err(WindowFull) => {
                 let d = disconnect_envelope(
@@ -154,7 +168,7 @@ impl<P: PeerSet> Bridge<P> {
                     DisconnectReason::Overloaded,
                     "send window exceeded: peer not acknowledging",
                 );
-                let _ = self.app_in_tx.send(P::join(key, d)).await;
+                let _ = self.app_in_tx.send(P::join_in(key, d)).await;
                 self.peers.remove(key);
             }
         }
@@ -162,13 +176,23 @@ impl<P: PeerSet> Bridge<P> {
 
     /// Network → app: consume ACKs; dedup/reorder + deliver the rest. Returns
     /// `Break` when the app channel has closed.
-    async fn on_inbound(&mut self, msg: P::Msg) -> ControlFlow<()> {
-        let (key, env) = P::split(msg);
+    async fn on_inbound(&mut self, msg: P::In) -> ControlFlow<()> {
+        let (key, env) = match self.peers.split_in(msg) {
+            Ok(message) => message,
+            Err(other) => {
+                return match self.app_in_tx.send(other).await {
+                    Ok(()) => ControlFlow::Continue(()),
+                    Err(_) => ControlFlow::Break(()),
+                };
+            }
+        };
         let now = now_ms(self.epoch);
 
         if env.route_id == routes::ACK {
             if let Ok(ack) = self.control_codec.decode::<Ack>(&env.payload) {
-                self.peers.pipe_mut(key).on_ack(&ack, now);
+                if let Some(pipe) = self.peers.pipe_mut(key) {
+                    pipe.on_ack(&ack, now);
+                }
             }
             return ControlFlow::Continue(());
         }
@@ -178,12 +202,15 @@ impl<P: PeerSet> Bridge<P> {
             return ControlFlow::Continue(());
         }
 
-        match self.peers.pipe_mut(key).handle_incoming(env, now) {
+        let Some(pipe) = self.peers.pipe_mut(key) else {
+            return ControlFlow::Continue(());
+        };
+        match pipe.handle_incoming(env, now) {
             Inbound::Deliver(envs) => {
                 for e in envs {
                     self.peers.on_delivered(key, &e);
                     let is_disconnect = e.route_id == routes::DISCONNECT;
-                    if self.app_in_tx.send(P::join(key, e)).await.is_err() {
+                    if self.app_in_tx.send(P::join_in(key, e)).await.is_err() {
                         return ControlFlow::Break(());
                     }
                     if is_disconnect {
@@ -199,7 +226,7 @@ impl<P: PeerSet> Bridge<P> {
                     DisconnectReason::ProtocolViolation,
                     "ordering buffer overflow",
                 );
-                let _ = self.app_in_tx.send(P::join(key, d)).await;
+                let _ = self.app_in_tx.send(P::join_in(key, d)).await;
                 self.peers.remove(key);
             }
         }
@@ -227,18 +254,18 @@ impl<P: PeerSet> Bridge<P> {
         });
 
         for (key, env) in retransmits {
-            let _ = self.net_out_tx.send(P::join(key, env)).await;
+            let _ = self.net_out_tx.send(P::join_out(key, env)).await;
         }
         for (key, ack) in acks {
             let _ = self
                 .net_out_tx
-                .send(P::join(key, ack_envelope(self.control_codec, &ack)))
+                .send(P::join_out(key, ack_envelope(self.control_codec, &ack)))
                 .await;
         }
         for (key, seq, route_id) in dropped {
             let _ = self
                 .app_in_tx
-                .send(P::join(
+                .send(P::join_in(
                     key,
                     dropped_envelope(self.control_codec, seq, route_id),
                 ))

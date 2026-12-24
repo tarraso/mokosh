@@ -21,9 +21,8 @@ A UDP server. The clients must use the same key.
 use kudel_protocol::compression::NoCompressor;
 use kudel_protocol::encryption::NoEncryptor;
 use kudel_protocol::{CodecType, ReliabilityConfig};
-use kudel_server::transport::{udp::UdpServer, ReliableServerLink};
+use kudel_server::transport::{udp::UdpServer, ReliableServerLink, ServerTransport};
 use kudel_server::{GameEvent, Server, ServerConfig};
-use tokio::sync::mpsc;
 
 /// 32 random bytes shared by the server and all players.
 fn load_key() -> [u8; 32] {
@@ -33,12 +32,9 @@ fn load_key() -> [u8; 32] {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // transport <-> reliability <-> event loop
-    let (transport_tx, from_transport) = mpsc::channel(100);
-    let (to_transport, transport_rx) = mpsc::channel(100);
     let transport = UdpServer::new("127.0.0.1:8080".parse()?).with_datagram_encryption(load_key());
-    tokio::spawn(transport.run(transport_tx, transport_rx, None));
-    let (incoming, outgoing) =
-        ReliableServerLink::new(ReliabilityConfig::default()).spawn(from_transport, to_transport);
+    let link = ReliableServerLink::new(ReliabilityConfig::default());
+    let (incoming, outgoing, _task) = link.wrap(transport).start();
 
     let json = CodecType::from_id(1)?;
     let config = ServerConfig {

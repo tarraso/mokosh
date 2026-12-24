@@ -16,9 +16,11 @@
 //! ```
 
 use kudel_client::Client;
+use kudel_protocol::messages::{routes, Hello};
 use kudel_protocol::{
-    calculate_global_schema_hash, codec::Codec, Envelope, EnvelopeFlags, GameMessage,
-    MessageRegistry, SessionId, CURRENT_PROTOCOL_VERSION,
+    calculate_global_schema_hash, codec::Codec, CodecType, Envelope, EnvelopeFlags, GameMessage,
+    MessageRegistry, PeerIdentity, SessionEnvelope, SessionId, TransportCommand, TransportEvent,
+    CURRENT_PROTOCOL_VERSION, MIN_PROTOCOL_VERSION,
 };
 use kudel_protocol_derive::GameMessage;
 use kudel_server::Server;
@@ -232,12 +234,44 @@ fn demo_global_schema_hash() {
 async fn demo_server_type_safe() {
     println!("\n=== Server Type-Safe Messaging ===\n");
 
-    let (_incoming_tx, incoming_rx) = mpsc::channel(10);
+    let (incoming_tx, incoming_rx) = mpsc::channel(10);
     let (outgoing_tx, mut outgoing_rx) = mpsc::channel(10);
 
     let mut server = Server::new(incoming_rx, outgoing_tx);
 
     let session_id = SessionId::new_v4();
+
+    // A player connects: the transport opens a session, the client says HELLO.
+    let json = CodecType::from_id(1).unwrap();
+    let hello = Hello {
+        guest_resume: false,
+        protocol_version: CURRENT_PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        codec_id: json.id(),
+        schema_hash: 0,
+        reliability: false,
+    };
+    let hello = Envelope::new_simple(
+        CURRENT_PROTOCOL_VERSION,
+        json.id(),
+        0,
+        routes::HELLO,
+        1,
+        EnvelopeFlags::RELIABLE,
+        json.encode(&hello).unwrap(),
+    );
+    let opened = TransportEvent::Opened {
+        session_id,
+        identity: PeerIdentity::Anonymous,
+    };
+    incoming_tx.send(opened).await.unwrap();
+    let hello = SessionEnvelope::new(session_id, hello);
+    incoming_tx
+        .send(TransportEvent::Message(hello))
+        .await
+        .unwrap();
+    while server.tick().await.unwrap().is_none() {}
+    outgoing_rx.recv().await.unwrap(); // HELLO_OK
 
     // Type-safe server send
     let player_state = PlayerState {
@@ -249,7 +283,9 @@ async fn demo_server_type_safe() {
 
     server.send_message(session_id, player_state).await.unwrap();
 
-    let sent = outgoing_rx.recv().await.unwrap();
+    let Some(TransportCommand::Send(sent)) = outgoing_rx.recv().await else {
+        return;
+    };
     println!("✅ Server sent PlayerState:");
     println!("   route_id: {} (automatic)", sent.envelope.route_id);
     println!(

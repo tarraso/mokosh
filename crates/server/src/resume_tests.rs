@@ -1,9 +1,10 @@
 use super::*;
+use crate::test_util::{commands, Commands};
 use bytes::Bytes;
 
-fn server(config: ServerConfig) -> (Server, mpsc::Receiver<SessionEnvelope>) {
+fn server(config: ServerConfig) -> (Server, Commands) {
     let (_, rx) = mpsc::channel(64);
-    let (tx, out) = mpsc::channel(64);
+    let (tx, out) = commands(64);
     (
         Server::with_full_config(
             rx,
@@ -47,9 +48,26 @@ fn packet<T: serde::Serialize>(
         ),
     }
 }
+impl Server {
+    /// Handles one message as `tick()` would, without waiting for a transport.
+    async fn deliver(&mut self, message: SessionEnvelope) -> Result<(), ServerError> {
+        self.handle_session_envelope(message)?;
+        self.flush().await
+    }
+}
+fn open(server: &mut Server, session_id: SessionId) {
+    server.handle_transport_event(TransportEvent::Opened {
+        session_id,
+        identity: PeerIdentity::Anonymous,
+    });
+}
 async fn hello(server: &mut Server, session: SessionId, protected: bool) {
+    open(server, session);
+    late_hello(server, session, protected).await;
+}
+async fn late_hello(server: &mut Server, session: SessionId, protected: bool) {
     server
-        .handle_session_envelope(packet(
+        .deliver(packet(
             session,
             routes::HELLO,
             Hello {
@@ -65,10 +83,7 @@ async fn hello(server: &mut Server, session: SessionId, protected: bool) {
         .await
         .unwrap();
 }
-async fn response<T: serde::de::DeserializeOwned>(
-    out: &mut mpsc::Receiver<SessionEnvelope>,
-    route: u16,
-) -> T {
+async fn response<T: serde::de::DeserializeOwned>(out: &mut Commands, route: u16) -> T {
     loop {
         let p = out.recv().await.unwrap();
         if p.envelope.route_id == route {
@@ -104,22 +119,19 @@ async fn snapshot_gate_blocks_game_and_late_owner_cleanup() {
     let old = SessionId::new_v4();
     hello(&mut server, old, true).await;
     server
-        .handle_session_envelope(packet(old, routes::RESUME_REQUEST, initial(1), true))
+        .deliver(packet(old, routes::RESUME_REQUEST, initial(1), true))
         .await
         .unwrap();
     let accepted: ResumeAccepted = response(&mut out, routes::RESUME_ACCEPTED).await;
     while server.event_rx.try_recv().is_ok() {}
-    server
-        .handle_session_envelope(packet(old, 100, 1, true))
-        .await
-        .unwrap();
+    server.deliver(packet(old, 100, 1, true)).await.unwrap();
     assert!(server.event_rx.try_recv().is_err());
     server
         .supply_resume_snapshot(accepted.player_id, old, snapshot(10))
         .await
         .unwrap();
     server
-        .handle_session_envelope(packet(
+        .deliver(packet(
             old,
             routes::SNAPSHOT_APPLIED,
             SnapshotApplied { snapshot_id: 9 },
@@ -131,7 +143,7 @@ async fn snapshot_gate_blocks_game_and_late_owner_cleanup() {
     let new = SessionId::new_v4();
     hello(&mut server, new, true).await;
     server
-        .handle_session_envelope(packet(
+        .deliver(packet(
             new,
             routes::RESUME_REQUEST,
             ResumeRequest {
@@ -148,7 +160,7 @@ async fn snapshot_gate_blocks_game_and_late_owner_cleanup() {
         .await
         .is_err());
     server
-        .handle_session_envelope(packet(
+        .deliver(packet(
             old,
             routes::DISCONNECT,
             Disconnect {
@@ -160,19 +172,16 @@ async fn snapshot_gate_blocks_game_and_late_owner_cleanup() {
         .await
         .unwrap();
     assert_eq!(server.player_id(new), Some(accepted.player_id));
-    server
-        .handle_session_envelope(packet(old, 100, 2, true))
-        .await
-        .unwrap();
+    server.deliver(packet(old, 100, 2, true)).await.unwrap();
     assert!(!server.sessions.contains_key(&old));
-    hello(&mut server, old, true).await;
+    late_hello(&mut server, old, true).await;
     assert!(!server.sessions.contains_key(&old));
     server
         .supply_resume_snapshot(accepted.player_id, new, snapshot(12))
         .await
         .unwrap();
     server
-        .handle_session_envelope(packet(
+        .deliver(packet(
             new,
             routes::SNAPSHOT_APPLIED,
             SnapshotApplied { snapshot_id: 10 },
@@ -182,7 +191,7 @@ async fn snapshot_gate_blocks_game_and_late_owner_cleanup() {
         .unwrap();
     assert!(!server.guests.ready(new));
     server
-        .handle_session_envelope(packet(
+        .deliver(packet(
             new,
             routes::SNAPSHOT_APPLIED,
             SnapshotApplied { snapshot_id: 12 },
@@ -192,10 +201,7 @@ async fn snapshot_gate_blocks_game_and_late_owner_cleanup() {
         .unwrap();
     assert!(server.guests.ready(new));
     while server.event_rx.try_recv().is_ok() {}
-    server
-        .handle_session_envelope(packet(new, 100, 3, true))
-        .await
-        .unwrap();
+    server.deliver(packet(new, 100, 3, true)).await.unwrap();
     assert!(
         matches!(server.event_rx.try_recv(),Ok(GameEvent::GameMessage { session_id, .. }) if session_id == new)
     );
@@ -209,7 +215,7 @@ async fn plaintext_and_disabled_resume_fail_closed_and_pending_is_bounded() {
     // Wire ENCRYPTED flags are no evidence of authenticated UDP.
     let mut request = packet(id, routes::RESUME_REQUEST, initial(1), false);
     request.envelope.flags |= EnvelopeFlags::ENCRYPTED;
-    s.handle_session_envelope(request).await.unwrap();
+    s.deliver(request).await.unwrap();
     assert_eq!(
         response::<ResumeError>(&mut out, routes::RESUME_ERROR).await,
         ResumeError::Unsupported
@@ -241,13 +247,13 @@ async fn malformed_resume_and_oversized_snapshot_do_not_create_or_ready_guest() 
     hello(&mut s, id, true).await;
     let mut bad = packet(id, routes::RESUME_REQUEST, initial(1), true);
     bad.envelope.payload = Bytes::from_static(b"{");
-    s.handle_session_envelope(bad).await.unwrap();
+    s.deliver(bad).await.unwrap();
     assert_eq!(
         response::<ResumeError>(&mut out, routes::RESUME_ERROR).await,
         ResumeError::InvalidToken
     );
     assert_eq!(s.guests.len(), 0);
-    s.handle_session_envelope(packet(id, routes::RESUME_REQUEST, initial(1), true))
+    s.deliver(packet(id, routes::RESUME_REQUEST, initial(1), true))
         .await
         .unwrap();
     let accepted: ResumeAccepted = response(&mut out, routes::RESUME_ACCEPTED).await;
@@ -265,7 +271,7 @@ async fn malformed_resume_and_oversized_snapshot_do_not_create_or_ready_guest() 
         true,
     );
     bad_ack.envelope.payload = Bytes::from_static(b"{");
-    s.handle_session_envelope(bad_ack).await.unwrap();
+    s.deliver(bad_ack).await.unwrap();
     assert!(!s.guests.ready(id));
 }
 
@@ -276,21 +282,21 @@ async fn detached_guest_occupies_capacity_but_can_resume_at_full_capacity() {
     let (mut s, mut out) = server(cfg);
     let id = SessionId::new_v4();
     hello(&mut s, id, true).await;
-    s.handle_session_envelope(packet(id, routes::RESUME_REQUEST, initial(1), true))
+    s.deliver(packet(id, routes::RESUME_REQUEST, initial(1), true))
         .await
         .unwrap();
     let accepted: ResumeAccepted = response(&mut out, routes::RESUME_ACCEPTED).await;
     s.retire_session(id, false);
     let other = SessionId::new_v4();
     hello(&mut s, other, true).await;
-    s.handle_session_envelope(packet(other, routes::RESUME_REQUEST, initial(2), true))
+    s.deliver(packet(other, routes::RESUME_REQUEST, initial(2), true))
         .await
         .unwrap();
     assert_eq!(
         response::<ResumeError>(&mut out, routes::RESUME_ERROR).await,
         ResumeError::Capacity
     );
-    s.handle_session_envelope(packet(
+    s.deliver(packet(
         other,
         routes::RESUME_REQUEST,
         ResumeRequest {
@@ -310,7 +316,8 @@ async fn detached_guest_occupies_capacity_but_can_resume_at_full_capacity() {
 async fn protocol_one_is_rejected_instead_of_creating_a_player() {
     let (mut s, mut out) = server(config());
     let id = SessionId::new_v4();
-    s.handle_session_envelope(packet(
+    open(&mut s, id);
+    s.deliver(packet(
         id,
         routes::HELLO,
         Hello {

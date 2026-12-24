@@ -18,6 +18,7 @@ use kudel_protocol::{
 use kudel_protocol_derive::GameMessage;
 use kudel_server::transport::udp::UdpServer;
 use kudel_server::transport::ReliableServerLink;
+use kudel_server::transport::ServerTransport;
 use kudel_server::{GameEvent, Server, ServerConfig};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
@@ -75,7 +76,11 @@ async fn server_mode(
         transport.require_encryption(false)
     };
     tasks.0.push(tokio::spawn(async move {
-        transport.run(in_tx, out_rx, Some(ready_tx)).await.unwrap();
+        transport
+            .with_ready(ready_tx)
+            .run(in_tx, out_rx)
+            .await
+            .unwrap();
     }));
     ready_rx.await.unwrap();
     let (in_rx, out_tx) = ReliableServerLink::new(reliability())

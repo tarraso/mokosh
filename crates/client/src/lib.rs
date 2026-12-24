@@ -45,8 +45,8 @@ use kudel_protocol::{
     },
     open_payload,
     reliability::{ExpiredMessage, ReliabilityConfig, ReliabilityMode},
-    CodecType, ConnectionState, Envelope, EnvelopeFlags, MessageDropped, MessageRegistry,
-    CURRENT_PROTOCOL_VERSION, MIN_PROTOCOL_VERSION,
+    CloseReason, CodecType, ConnectionState, Envelope, EnvelopeFlags, MessageDropped,
+    MessageRegistry, CURRENT_PROTOCOL_VERSION, MIN_PROTOCOL_VERSION,
 };
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -637,6 +637,56 @@ where
                 _ = interval.tick() => self.handle_periodic_tasks().await?,
                 Some(cmd) = self.cmd_rx.recv() => self.process_command(cmd).await,
             }
+        }
+    }
+
+    /// Runs the client together with its transport and reports why the connection
+    /// ended, including errors of the transport. Pass the transport's ends of the
+    /// channels the client was created with. Call [`Client::connect`] first.
+    ///
+    /// ```
+    /// # use kudel_client::{transport::memory::MemoryTransport, Client, ClientExit};
+    /// # use tokio::sync::mpsc;
+    /// # async fn example(transport: MemoryTransport) -> Result<(), Box<dyn std::error::Error>> {
+    /// let (incoming_tx, incoming_rx) = mpsc::channel(100);
+    /// let (outgoing_tx, outgoing_rx) = mpsc::channel(100);
+    /// let mut client = Client::new(incoming_rx, outgoing_tx);
+    /// client.connect().await?;
+    /// match client.run_with(transport, incoming_tx, outgoing_rx).await? {
+    ///     ClientExit::TransportClosed(reason) => println!("Cannot play: {reason}"),
+    ///     exit => println!("Finished: {exit:?}"),
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[cfg(all(feature = "native", not(feature = "wasm")))]
+    pub async fn run_with<T: kudel_protocol::Transport>(
+        self,
+        transport: T,
+        incoming_tx: mpsc::Sender<Envelope>,
+        outgoing_rx: mpsc::Receiver<Envelope>,
+    ) -> Result<ClientExit, ClientError> {
+        /// Time the transport has to send the last messages of the client.
+        const CLOSE_GRACE: Duration = Duration::from_secs(3);
+
+        let network = transport.run(incoming_tx, outgoing_rx);
+        let client = self.run_until_closed();
+        tokio::pin!(network, client);
+        let result = tokio::select! {
+            exit = &mut client => {
+                let _ = tokio::time::timeout(CLOSE_GRACE, network).await;
+                return exit;
+            }
+            result = &mut network => result,
+        };
+        // The client still has to read what arrived before the end, such as a
+        // DISCONNECT that explains it.
+        let exit = client.await;
+        match (exit, result) {
+            (Ok(ClientExit::IncomingClosed) | Err(ClientError::ChannelSendError), Err(error)) => {
+                Ok(ClientExit::TransportClosed(T::close_reason(&error)))
+            }
+            (exit, _) => exit,
         }
     }
 
@@ -1257,6 +1307,8 @@ where
 #[derive(Debug)]
 pub enum ClientExit {
     IncomingClosed,
+    /// The transport failed. Only [`Client::run_with`] can tell why.
+    TransportClosed(CloseReason),
     LocalDisconnect,
     ServerDisconnect(Disconnect),
 }

@@ -21,7 +21,9 @@
 use super::Transport;
 use crate::compat::mpsc;
 use async_trait::async_trait;
-use kudel_protocol::{Bridge, CodecType, Envelope, PeerSet, ReliabilityConfig, ReliablePipe};
+use kudel_protocol::{
+    Bridge, CloseReason, CodecType, Envelope, PeerSet, ReliabilityConfig, ReliablePipe,
+};
 use std::time::Duration;
 
 /// Channel buffer between the decorator and the wrapped transport.
@@ -78,17 +80,24 @@ impl SinglePeer {
 }
 
 impl PeerSet for SinglePeer {
-    type Msg = Envelope;
+    type In = Envelope;
+    type Out = Envelope;
     type Key = ();
 
-    fn split(msg: Envelope) -> ((), Envelope) {
-        ((), msg)
+    fn split_in(&mut self, env: Envelope) -> Result<((), Envelope), Envelope> {
+        Ok(((), env))
     }
-    fn join(_key: (), env: Envelope) -> Envelope {
+    fn split_out(&mut self, env: Envelope) -> Result<((), Envelope), Envelope> {
+        Ok(((), env))
+    }
+    fn join_in(_key: (), env: Envelope) -> Envelope {
         env
     }
-    fn pipe_mut(&mut self, _key: ()) -> &mut ReliablePipe {
-        &mut self.pipe
+    fn join_out(_key: (), env: Envelope) -> Envelope {
+        env
+    }
+    fn pipe_mut(&mut self, _key: ()) -> Option<&mut ReliablePipe> {
+        Some(&mut self.pipe)
     }
     fn remove(&mut self, _key: ()) {}
     fn for_each_pipe(&mut self, mut f: impl FnMut((), &mut ReliablePipe)) {
@@ -102,6 +111,10 @@ impl<T: Transport> Transport for ReliableLink<T> {
         self.inner.protected()
     }
     type Error = T::Error;
+
+    fn close_reason(error: &Self::Error) -> CloseReason {
+        T::close_reason(error)
+    }
 
     async fn run(
         self,

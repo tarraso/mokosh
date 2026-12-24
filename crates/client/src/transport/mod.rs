@@ -1,4 +1,7 @@
-pub mod memory;
+/// In-memory transport for tests and for a player whose server runs in the same process.
+pub mod memory {
+    pub use kudel_protocol::memory::{MemoryTransport, MemoryTransportError};
+}
 
 #[cfg(feature = "native")]
 pub mod websocket;

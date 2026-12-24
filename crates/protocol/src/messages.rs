@@ -163,6 +163,9 @@ pub enum ErrorReason {
 
     /// Client and server disagree on whether the reliability layer is enabled
     ReliabilityMismatch,
+
+    /// The game does not let this player in
+    Refused,
 }
 
 impl std::fmt::Display for ErrorReason {
@@ -173,6 +176,7 @@ impl std::fmt::Display for ErrorReason {
             ErrorReason::ServerFull => write!(f, "ServerFull"),
             ErrorReason::Maintenance => write!(f, "Maintenance"),
             ErrorReason::ReliabilityMismatch => write!(f, "ReliabilityMismatch"),
+            ErrorReason::Refused => write!(f, "Refused"),
         }
     }
 }
@@ -251,6 +255,9 @@ pub enum DisconnectReason {
 
     /// Peer fell too far behind on acknowledgements (send window exceeded)
     Overloaded,
+
+    /// The same player connected again; the newer connection stays
+    Replaced,
 }
 
 impl std::fmt::Display for DisconnectReason {
@@ -266,6 +273,7 @@ impl std::fmt::Display for DisconnectReason {
             DisconnectReason::MessageTooOld => write!(f, "MessageTooOld"),
             DisconnectReason::ProtocolViolation => write!(f, "ProtocolViolation"),
             DisconnectReason::Overloaded => write!(f, "Overloaded"),
+            DisconnectReason::Replaced => write!(f, "Replaced"),
         }
     }
 }

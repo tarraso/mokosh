@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use kudel_protocol::quic::{
     client_config, drive, CertificateFingerprint, QuicConfig, QuicError, QuicSide, SERVER_NAME,
 };
-use kudel_protocol::Envelope;
+use kudel_protocol::{CloseReason, Envelope};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -82,6 +82,16 @@ impl Transport for QuicClient {
     /// Always encrypted, and the server is authenticated by its fingerprint.
     fn protected(&self) -> bool {
         true
+    }
+
+    fn close_reason(error: &Self::Error) -> CloseReason {
+        match error {
+            QuicClientError::FingerprintMismatch => CloseReason::Rejected(error.to_string()),
+            QuicClientError::Quic(QuicError::ConnectionLost(text)) => {
+                CloseReason::Lost(text.clone())
+            }
+            _ => CloseReason::Unavailable(error.to_string()),
+        }
     }
 
     async fn run(

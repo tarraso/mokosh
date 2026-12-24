@@ -5,12 +5,14 @@
 //! Uses `tick()` method for non-blocking event processing.
 
 pub mod resume;
+#[cfg(test)]
+mod test_util;
 pub mod transport;
 use kudel_protocol::{open_payload, resume::*, PayloadError, PlayerId};
 use resume::Guests;
 
 use kudel_protocol::{
-    auth::AuthProvider,
+    auth::{AuthProvider, AuthResult},
     compression::{CompressionType, Compressor, NoCompressor},
     encryption::{EncryptionType, Encryptor, NoEncryptor},
     messages::{
@@ -19,10 +21,11 @@ use kudel_protocol::{
     },
     negotiate_version,
     reliability::{ReliabilityConfig, ReliabilityMode},
-    CodecType, ConnectionState, Envelope, EnvelopeFlags, MessageRegistry, SessionEnvelope,
-    SessionId, CURRENT_PROTOCOL_VERSION, MIN_PROTOCOL_VERSION,
+    CodecType, ConnectionState, Envelope, EnvelopeFlags, MessageRegistry, PeerIdentity,
+    SessionEnvelope, SessionId, TransportCommand, TransportEvent, CURRENT_PROTOCOL_VERSION,
+    MIN_PROTOCOL_VERSION,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
@@ -74,6 +77,7 @@ pub enum GameEvent {
 /// - Security state (replay protection, rate limiting)
 #[derive(Debug)]
 struct SessionState {
+    identity: PeerIdentity,
     protected: bool,
     guest_resume: bool,
     ordinal: u64,
@@ -112,9 +116,10 @@ struct SessionState {
 
 impl SessionState {
     /// Creates a new session state for a newly connected client
-    fn new(game_codec: CodecType, rate_limit_burst: u32) -> Self {
+    fn new(identity: PeerIdentity, game_codec: CodecType, rate_limit_burst: u32) -> Self {
         let now = Instant::now();
         Self {
+            identity,
             protected: false,
             guest_resume: false,
             ordinal: 0,
@@ -132,18 +137,34 @@ impl SessionState {
     }
 }
 
+/// Bound on [`Server::backlog`].
+const MAX_BACKLOG: usize = 4096;
+
+/// A connection that has not sent HELLO yet. It does not take a player slot.
+struct PendingPeer {
+    identity: PeerIdentity,
+    opened_at: Instant,
+}
+
+/// Decides whether a player may join. `Err` carries the text shown to the player.
+type Admission = Box<dyn FnMut(&PeerIdentity) -> Result<(), String> + Send>;
+
+/// Outcome of an [`AuthProvider`] call.
+type AuthOutcome = (SessionId, kudel_protocol::Result<AuthResult>);
+
 /// Server configuration
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
-    /// Opt-in in-memory guest resume; accepted only over protected UDP.
+    /// Opt-in in-memory guest resume; accepted only over a transport that
+    /// encrypts and authenticates its traffic.
     pub guest_resume: Option<resume::GuestResumeConfig>,
     /// Maximum concurrent clients. With guest resume, detached guests reserve
     /// this logical capacity and pending transports have a separate bounded cap.
-    /// Without resume, this includes transports still completing HELLO.
+    /// Connections that have not sent HELLO yet do not count.
     /// A value of 0 rejects all new clients.
     pub max_concurrent_sessions: usize,
 
-    /// Timeout for HELLO handshake
+    /// Time a new connection has to send HELLO
     pub hello_timeout: Duration,
 
     /// Keepalive PING interval
@@ -212,18 +233,31 @@ where
     C: Compressor,
     E: Encryptor,
 {
-    /// Channel to receive envelopes from transport layer
-    incoming_rx: mpsc::Receiver<SessionEnvelope>,
+    /// What happens on the connections, from the transport layer
+    incoming_rx: mpsc::Receiver<TransportEvent>,
 
-    /// Channel to send envelopes to transport layer
-    outgoing_tx: mpsc::Sender<SessionEnvelope>,
+    /// Commands for the transport layer
+    outgoing_tx: mpsc::Sender<TransportCommand>,
+
+    /// Commands not handed to the transport yet. Handlers only queue them, so that
+    /// a cancelled `tick()` cannot stop halfway through a message.
+    outbox: VecDeque<TransportCommand>,
+
+    /// Events that arrived while the server was waiting to send. Without it the
+    /// server and a transport could wait for each other forever.
+    backlog: VecDeque<TransportEvent>,
+
+    /// Connections that have not sent HELLO yet
+    pending: HashMap<SessionId, PendingPeer>,
+
+    /// The game's own check of who may join
+    admission: Option<Admission>,
 
     /// Map of active client sessions
     /// Each SessionId maps to a SessionState containing per-client data
     sessions: HashMap<SessionId, SessionState>,
     guests: Guests,
     next_ordinal: u64,
-    retired_transports: HashMap<SessionId, Instant>,
 
     /// Codec to use for control messages (default: JSON)
     control_codec: CodecType,
@@ -239,6 +273,11 @@ where
 
     /// Optional authentication provider
     auth_provider: Option<Arc<dyn AuthProvider>>,
+
+    /// Results of authentication, which runs in tasks of its own so that a slow
+    /// provider does not hold up the other players
+    auth_tx: mpsc::UnboundedSender<AuthOutcome>,
+    auth_rx: mpsc::UnboundedReceiver<AuthOutcome>,
 
     /// Compressor for game messages (zero-cost via generics)
     compressor: C,
@@ -261,8 +300,8 @@ impl Server<NoCompressor, NoEncryptor> {
     /// Uses JSON codec (ID=1) for both control and game messages.
     /// No compression or encryption.
     pub fn new(
-        incoming_rx: mpsc::Receiver<SessionEnvelope>,
-        outgoing_tx: mpsc::Sender<SessionEnvelope>,
+        incoming_rx: mpsc::Receiver<TransportEvent>,
+        outgoing_tx: mpsc::Sender<TransportCommand>,
     ) -> Self {
         Self::with_compression_encryption(
             incoming_rx,
@@ -283,8 +322,8 @@ where
 {
     /// Creates a new server with custom compressor and encryptor
     pub fn with_compression_encryption(
-        incoming_rx: mpsc::Receiver<SessionEnvelope>,
-        outgoing_tx: mpsc::Sender<SessionEnvelope>,
+        incoming_rx: mpsc::Receiver<TransportEvent>,
+        outgoing_tx: mpsc::Sender<TransportCommand>,
         control_codec_id: u8,
         game_codec_id: u8,
         compressor: C,
@@ -312,8 +351,8 @@ where
     ///
     /// # Arguments
     ///
-    /// * `incoming_rx` - Channel to receive session envelopes from transport
-    /// * `outgoing_tx` - Channel to send session envelopes to transport
+    /// * `incoming_rx` - Events from the transport
+    /// * `outgoing_tx` - Commands to the transport
     /// * `control_codec` - Codec for control messages (typically JSON)
     /// * `game_codec` - Codec for game messages (JSON, Postcard, or Raw)
     /// * `config` - Server configuration (timeouts, intervals, auth_required)
@@ -323,8 +362,8 @@ where
     /// * `encryptor` - Encryptor instance (NoEncryptor, ChaCha20Poly1305Encryptor, etc.)
     #[allow(clippy::too_many_arguments)]
     pub fn with_full_config(
-        incoming_rx: mpsc::Receiver<SessionEnvelope>,
-        outgoing_tx: mpsc::Sender<SessionEnvelope>,
+        incoming_rx: mpsc::Receiver<TransportEvent>,
+        outgoing_tx: mpsc::Sender<TransportCommand>,
         control_codec: CodecType,
         game_codec: CodecType,
         config: ServerConfig,
@@ -335,6 +374,7 @@ where
     ) -> Self {
         // Create internal event channel for game events
         let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (auth_tx, auth_rx) = mpsc::unbounded_channel();
 
         // Create interval for periodic tasks (keepalive, timeout checks)
         let periodic_interval = tokio::time::interval(Duration::from_secs(1));
@@ -342,15 +382,20 @@ where
         Self {
             incoming_rx,
             outgoing_tx,
+            outbox: VecDeque::new(),
+            backlog: VecDeque::new(),
+            pending: HashMap::new(),
+            admission: None,
             sessions: HashMap::new(), // Initially no connected clients
             guests: Guests::default(),
             next_ordinal: 0,
-            retired_transports: HashMap::new(),
             control_codec,
             default_game_codec: game_codec, // Default, overridden by client HELLO
             config,
             message_registry,
             auth_provider,
+            auth_tx,
+            auth_rx,
             compressor,
             encryptor,
             event_tx,
@@ -369,28 +414,88 @@ where
         })
     }
 
+    /// Sets the game's own check of who may join, for example only friends or only
+    /// members of a lobby. It runs when a player says HELLO, for every transport.
+    /// The text in `Err` is shown to the player.
+    ///
+    /// ```
+    /// # use kudel_server::Server;
+    /// # use kudel_protocol::PeerIdentity;
+    /// # fn example(server: &mut Server) {
+    /// server.set_admission(|player| match player {
+    ///     PeerIdentity::Verified { id, .. } if id == "banned" => Err("You are banned".into()),
+    ///     _ => Ok(()),
+    /// });
+    /// # }
+    /// ```
+    pub fn set_admission(
+        &mut self,
+        check: impl FnMut(&PeerIdentity) -> Result<(), String> + Send + 'static,
+    ) {
+        self.admission = Some(Box::new(check));
+    }
+
+    /// Who the player is, as reported by the transport. `None` for a session that
+    /// does not exist, also right after it ended.
+    pub fn peer_identity(&self, session_id: SessionId) -> Option<&PeerIdentity> {
+        self.sessions.get(&session_id).map(|s| &s.identity)
+    }
+
+    /// Other sessions of the same verified player.
+    fn same_player(&self, session_id: SessionId, identity: &PeerIdentity) -> Vec<SessionId> {
+        if !identity.is_verified() {
+            return Vec::new();
+        }
+        self.sessions
+            .iter()
+            .filter(|(id, state)| **id != session_id && state.identity == *identity)
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// Ends a session: tells the client why, lets the transport drop the
+    /// connection and tells the game.
+    fn close_session(
+        &mut self,
+        session_id: SessionId,
+        reason: DisconnectReason,
+        message: String,
+        final_exit: bool,
+    ) {
+        let disconnect = Disconnect { reason, message };
+        if let Err(error) = self.send_control_message(session_id, routes::DISCONNECT, &disconnect) {
+            tracing::error!(session = %session_id, %error, "Failed to encode DISCONNECT");
+        }
+        self.outbox.push_back(TransportCommand::Close(session_id));
+        self.pending.remove(&session_id);
+        self.retire_session(session_id, final_exit);
+    }
+
+    /// Hands queued commands to the transport. Cancel-safe.
+    async fn flush(&mut self) -> Result<(), ServerError> {
+        while !self.outbox.is_empty() {
+            tokio::select! {
+                biased;
+                permit = self.outgoing_tx.reserve() => {
+                    let permit = permit.map_err(|_| ServerError::ChannelSendError)?;
+                    if let Some(command) = self.outbox.pop_front() {
+                        permit.send(command);
+                    }
+                }
+                Some(event) = self.incoming_rx.recv(), if self.backlog.len() < MAX_BACKLOG => {
+                    self.backlog.push_back(event);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Forgets a session and tells the game. The connection itself is not touched.
     fn retire_session(&mut self, session_id: SessionId, final_exit: bool) {
         let Some(state) = self.sessions.remove(&session_id) else {
             return;
         };
         if state.guest_resume {
-            let cap = self
-                .config
-                .max_concurrent_sessions
-                .saturating_mul(2)
-                .saturating_add(512);
-            if self.retired_transports.len() >= cap {
-                if let Some(oldest) = self
-                    .retired_transports
-                    .iter()
-                    .min_by_key(|(_, until)| *until)
-                    .map(|(id, _)| *id)
-                {
-                    self.retired_transports.remove(&oldest);
-                }
-            }
-            self.retired_transports
-                .insert(session_id, Instant::now() + Duration::from_secs(60));
             if final_exit {
                 if let Some(id) = self.guests.player(session_id) {
                     self.guests.remove(id, ResumeError::Revoked, Instant::now());
@@ -420,17 +525,14 @@ where
         let _ = self.event_tx.send(GameEvent::GuestEnded(player_id));
         if let Some(session_id) = owner {
             self.sessions.remove(&session_id);
-            self.send_control_message(
+            self.close_session(
                 session_id,
-                routes::DISCONNECT,
-                &Disconnect {
-                    reason: DisconnectReason::ClientRequested,
-                    message: "Guest revoked".into(),
-                },
-            )
-            .await?;
+                DisconnectReason::ClientRequested,
+                "Guest revoked".into(),
+                true,
+            );
         }
-        Ok(())
+        self.flush().await
     }
 
     /// Supply a freshly encoded authoritative snapshot for the current owner.
@@ -467,11 +569,11 @@ where
                 "No synchronizing owner for snapshot".into(),
             ));
         };
-        self.send_reliable_control_message(session, routes::RESUME_SNAPSHOT, &snapshot)
-            .await
+        self.send_reliable_control_message(session, routes::RESUME_SNAPSHOT, &snapshot)?;
+        self.flush().await
     }
 
-    async fn handle_resume_request(
+    fn handle_resume_request(
         &mut self,
         session: SessionId,
         envelope: Envelope,
@@ -482,24 +584,20 @@ where
             || !state.state.is_connected()
             || self.config.reliability.is_none()
         {
-            return self
-                .send_reliable_control_message(
-                    session,
-                    routes::RESUME_ERROR,
-                    &ResumeError::Unsupported,
-                )
-                .await;
+            return self.send_reliable_control_message(
+                session,
+                routes::RESUME_ERROR,
+                &ResumeError::Unsupported,
+            );
         }
         let request: ResumeRequest = match self.control_codec.decode(&envelope.payload) {
             Ok(request) => request,
             Err(_) => {
-                return self
-                    .send_reliable_control_message(
-                        session,
-                        routes::RESUME_ERROR,
-                        &ResumeError::InvalidToken,
-                    )
-                    .await
+                return self.send_reliable_control_message(
+                    session,
+                    routes::RESUME_ERROR,
+                    &ResumeError::InvalidToken,
+                )
             }
         };
         let existed = request.player_id.is_some();
@@ -512,27 +610,19 @@ where
             .guests
             .bind(session, state.ordinal, request, max_guests, Instant::now())
         {
-            Err(error) => {
-                self.send_reliable_control_message(session, routes::RESUME_ERROR, &error)
-                    .await
-            }
+            Err(error) => self.send_reliable_control_message(session, routes::RESUME_ERROR, &error),
             Ok((reply, previous, snapshot_needed)) => {
                 let id = reply.player_id;
                 if let Some(old) = previous {
                     // Remove only transport state. The registry already belongs to the new owner.
-                    self.retire_session(old, false);
-                    self.send_control_message(
+                    self.close_session(
                         old,
-                        routes::DISCONNECT,
-                        &Disconnect {
-                            reason: DisconnectReason::ClientRequested,
-                            message: "Transport replaced".into(),
-                        },
-                    )
-                    .await?;
+                        DisconnectReason::Replaced,
+                        "Transport replaced".into(),
+                        false,
+                    );
                 }
-                self.send_reliable_control_message(session, routes::RESUME_ACCEPTED, &reply)
-                    .await?;
+                self.send_reliable_control_message(session, routes::RESUME_ACCEPTED, &reply)?;
                 if !existed && self.guests.len() > created_before {
                     let _ = self.event_tx.send(GameEvent::GuestCreated(id));
                 }
@@ -547,7 +637,7 @@ where
         }
     }
 
-    async fn handle_snapshot_applied(
+    fn handle_snapshot_applied(
         &mut self,
         session: SessionId,
         envelope: Envelope,
@@ -557,8 +647,7 @@ where
             Err(_) => return Ok(()),
         };
         if let Some((player_id, newly_ready)) = self.guests.confirm(session, applied.snapshot_id) {
-            self.send_reliable_control_message(session, routes::RESUME_READY, &applied)
-                .await?;
+            self.send_reliable_control_message(session, routes::RESUME_READY, &applied)?;
             if newly_ready {
                 let _ = self.event_tx.send(GameEvent::GuestResumed {
                     player_id,
@@ -589,16 +678,8 @@ where
             "Disconnecting client session"
         );
 
-        let disconnect = Disconnect {
-            reason,
-            message: message.clone(),
-        };
-        self.send_control_message(session_id, routes::DISCONNECT, &disconnect)
-            .await?;
-
-        self.retire_session(session_id, true);
-
-        Ok(())
+        self.close_session(session_id, reason, message, true);
+        self.flush().await
     }
 
     /// Returns the RTT for a specific client session
@@ -676,6 +757,11 @@ where
     /// * `Err(ServerError)` - The transport is gone and the server cannot continue.
     ///   Invalid messages are not errors here: they disconnect their sender.
     ///
+    /// # Cancel safety
+    ///
+    /// `tick()` can be one of the branches of `tokio::select!`, as in the example.
+    /// Dropping it loses neither incoming messages nor replies nor events.
+    ///
     /// # Example
     ///
     /// ```no_run
@@ -715,33 +801,81 @@ where
     /// }
     /// ```
     pub async fn tick(&mut self) -> Result<Option<GameEvent>, ServerError> {
+        if let Ok(event) = self.event_rx.try_recv() {
+            return Ok(Some(event));
+        }
+        self.flush().await?;
+
+        if let Some(event) = self.backlog.pop_front() {
+            self.handle_transport_event(event);
+            return self.finish_tick().await;
+        }
+
+        // Only waiting may be cancelled. Everything below the `select!` either has
+        // no `.await` or keeps its progress in `self`.
         tokio::select! {
-            // Priority 1: Check for pending game events
-            Some(event) = self.event_rx.recv() => {
-                Ok(Some(event))
-            }
-
-            // Priority 2: Process incoming envelope from transport
-            Some(session_envelope) = self.incoming_rx.recv() => {
-                let session_id = session_envelope.session_id;
-                if let Err(error) = self.handle_session_envelope(session_envelope).await {
-                    self.handle_session_error(session_id, error).await?;
+            event = self.incoming_rx.recv() => match event {
+                Some(event) => self.handle_transport_event(event),
+                None => return Err(ServerError::TransportClosed),
+            },
+            Some((session_id, result)) = self.auth_rx.recv() => {
+                if let Err(error) = self.finish_auth(session_id, result) {
+                    self.handle_session_error(session_id, error);
                 }
-                // Check if an event was generated
-                Ok(self.event_rx.try_recv().ok())
             }
+            _ = self.periodic_interval.tick() => self.handle_periodic_tasks(),
+        }
+        self.finish_tick().await
+    }
 
-            // Priority 3: Periodic tasks (keepalive, timeouts)
-            _ = self.periodic_interval.tick() => {
-                self.handle_periodic_tasks().await?;
-                // Check if disconnect events were generated
-                Ok(self.event_rx.try_recv().ok())
+    async fn finish_tick(&mut self) -> Result<Option<GameEvent>, ServerError> {
+        let flushed = self.flush().await;
+        // Even if the transport is gone, the game must learn who left.
+        if let Ok(event) = self.event_rx.try_recv() {
+            return Ok(Some(event));
+        }
+        flushed?;
+        Ok(None)
+    }
+
+    /// Applies one event from the transport.
+    fn handle_transport_event(&mut self, event: TransportEvent) {
+        match event {
+            TransportEvent::Opened {
+                session_id,
+                identity,
+            } => {
+                let limit = self
+                    .config
+                    .max_concurrent_sessions
+                    .saturating_mul(2)
+                    .saturating_add(512);
+                if self.pending.len() >= limit {
+                    tracing::warn!(session = %session_id, "Too many connections without HELLO");
+                    self.outbox.push_back(TransportCommand::Close(session_id));
+                    return;
+                }
+                if self.sessions.contains_key(&session_id) {
+                    return;
+                }
+                self.pending.insert(
+                    session_id,
+                    PendingPeer {
+                        identity,
+                        opened_at: Instant::now(),
+                    },
+                );
             }
-
-            else => {
-                // All channels closed
-                tracing::info!("Server shutting down: all channels closed");
-                Ok(None)
+            TransportEvent::Message(message) => {
+                let session_id = message.session_id;
+                if let Err(error) = self.handle_session_envelope(message) {
+                    self.handle_session_error(session_id, error);
+                }
+            }
+            TransportEvent::Closed { session_id, reason } => {
+                tracing::info!(session = %session_id, %reason, "Connection closed");
+                self.pending.remove(&session_id);
+                self.retire_session(session_id, !reason.may_return());
             }
         }
     }
@@ -805,9 +939,8 @@ where
     }
 
     /// Handles periodic tasks: timeouts and keepalive for all sessions
-    async fn handle_periodic_tasks(&mut self) -> Result<(), ServerError> {
+    fn handle_periodic_tasks(&mut self) {
         let now = Instant::now();
-        self.retired_transports.retain(|_, until| now < *until);
         self.guests.maintenance(now);
         for id in self.guests.expired(now) {
             self.guests.remove(id, ResumeError::Expired, now);
@@ -818,77 +951,53 @@ where
 
         // Iterate over all sessions to check timeouts
         for (session_id, session_state) in &self.sessions {
-            // Check HELLO timeout (only when in Connecting state)
-            if session_state.state == ConnectionState::Connecting
-                && now.duration_since(session_state.last_received) > self.config.hello_timeout
-            {
-                tracing::error!(session = %session_id, "HELLO handshake timeout");
-                sessions_to_remove.push((*session_id, "HELLO handshake timeout".to_string()));
+            let limit = match session_state.state {
+                ConnectionState::Connecting => self.config.hello_timeout,
+                _ => self.config.connection_timeout,
+            };
+            if now.duration_since(session_state.last_received) > limit {
+                tracing::error!(session = %session_id, "Connection timeout - no messages received");
+                sessions_to_remove.push((
+                    *session_id,
+                    "Connection timeout - no messages received".to_string(),
+                ));
                 continue;
             }
 
-            // Check connection timeout (only when connected or authorized)
-            if session_state.state.is_connected() || session_state.state.is_authorized() {
-                if now.duration_since(session_state.last_received) > self.config.connection_timeout
-                {
-                    tracing::error!(session = %session_id, "Connection timeout - no messages received");
-                    sessions_to_remove.push((
-                        *session_id,
-                        "Connection timeout - no messages received".to_string(),
-                    ));
-                    continue;
-                }
-
-                // Check if we need to send keepalive PING
-                if now.duration_since(session_state.last_ping_sent) > self.config.keepalive_interval
-                {
-                    sessions_to_ping.push(*session_id);
-                }
+            // Check if we need to send keepalive PING
+            if now.duration_since(session_state.last_ping_sent) > self.config.keepalive_interval {
+                sessions_to_ping.push(*session_id);
+            }
+        }
+        for (session_id, peer) in &self.pending {
+            if now.duration_since(peer.opened_at) > self.config.hello_timeout {
+                tracing::error!(session = %session_id, "HELLO handshake timeout");
+                sessions_to_remove.push((*session_id, "HELLO handshake timeout".to_string()));
             }
         }
 
         // Send PINGs to sessions that need it
         for session_id in sessions_to_ping {
-            if let Err(e) = self.send_ping(session_id).await {
+            if let Err(e) = self.send_ping(session_id) {
                 tracing::error!(session = %session_id, error = %e, "Failed to send PING");
                 sessions_to_remove.push((session_id, format!("Keepalive PING failed: {e}")));
             }
         }
 
         for (session_id, message) in sessions_to_remove {
-            let disconnect = Disconnect {
-                reason: DisconnectReason::Timeout,
-                message,
-            };
-            if let Err(e) = self
-                .send_control_message(session_id, routes::DISCONNECT, &disconnect)
-                .await
-            {
-                // The event loop still owns its cleanup even if the downstream
-                // channel is already closed.
-                tracing::error!(
-                    session = %session_id,
-                    error = %e,
-                    "Failed to send timeout DISCONNECT"
-                );
-            }
-
-            self.retire_session(session_id, false);
+            self.close_session(session_id, DisconnectReason::Timeout, message, false);
         }
-
-        Ok(())
     }
 
     /// Sends a PING message for keepalive to a specific client
-    async fn send_ping(&mut self, session_id: SessionId) -> Result<(), ServerError> {
+    fn send_ping(&mut self, session_id: SessionId) -> Result<(), ServerError> {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_millis() as u64;
 
         let ping = Ping { timestamp };
-        self.send_control_message(session_id, routes::PING, &ping)
-            .await?;
+        self.send_control_message(session_id, routes::PING, &ping)?;
 
         // Update last_ping_sent for this session
         if let Some(session_state) = self.sessions.get_mut(&session_id) {
@@ -900,75 +1009,76 @@ where
     }
 
     /// Contains an error caused by one session: a peer that sends garbage loses its
-    /// own connection and nothing else. Only a dead transport is returned, because
-    /// no session can continue without it.
-    async fn handle_session_error(
-        &mut self,
-        session_id: SessionId,
-        error: ServerError,
-    ) -> Result<(), ServerError> {
-        if matches!(error, ServerError::ChannelSendError) {
-            return Err(error);
-        }
+    /// own connection and nothing else.
+    fn handle_session_error(&mut self, session_id: SessionId, error: ServerError) {
         tracing::warn!(session = %session_id, %error, "Disconnecting session after invalid message");
-        self.retire_session(session_id, true);
-        let disconnect = Disconnect {
-            reason: DisconnectReason::ProtocolViolation,
-            message: "Invalid message".to_string(),
-        };
-        self.send_control_message(session_id, routes::DISCONNECT, &disconnect)
-            .await
+        self.close_session(
+            session_id,
+            DisconnectReason::ProtocolViolation,
+            "Invalid message".to_string(),
+            true,
+        );
     }
 
     /// Handles a single session envelope
-    async fn handle_session_envelope(
+    fn handle_session_envelope(
         &mut self,
         session_envelope: SessionEnvelope,
     ) -> Result<(), ServerError> {
         let session_id = session_envelope.session_id;
         let envelope = session_envelope.envelope;
 
-        // Get or create session state for this client
-        // New clients start in Connecting state
+        // A session starts with HELLO on an open connection. Anything else, such as
+        // a late message of a session that is over, is ignored.
         if !self.sessions.contains_key(&session_id) {
-            if self
-                .retired_transports
-                .get(&session_id)
-                .is_some_and(|until| Instant::now() < *until)
-            {
+            if envelope.route_id == routes::DISCONNECT {
+                if self.pending.remove(&session_id).is_some() {
+                    self.outbox.push_back(TransportCommand::Close(session_id));
+                }
                 return Ok(());
             }
-            // A late transport-level teardown notification must not recreate a
-            // session that the server has already removed.
             if envelope.route_id != routes::HELLO {
-                tracing::debug!(
-                    session = %session_id,
-                    "Ignoring DISCONNECT for unknown session"
-                );
                 return Ok(());
+            }
+            let Some(peer) = self.pending.remove(&session_id) else {
+                tracing::debug!(session = %session_id, "Ignoring HELLO without a connection");
+                return Ok(());
+            };
+            if let Some(Err(message)) = self.admission.as_mut().map(|check| check(&peer.identity)) {
+                tracing::info!(session = %session_id, %message, "The game refused a player");
+                return self.reject_hello(
+                    session_id,
+                    &HelloError {
+                        reason: ErrorReason::Refused,
+                        message,
+                        expected_schema_hash: 0,
+                    },
+                );
             }
 
+            // The player's own older sessions are about to make room.
+            let replaced = self.same_player(session_id, &peer.identity);
+            let others = self.sessions.keys().filter(|id| !replaced.contains(id));
             let at_capacity = if let Some(cfg) = &self.config.guest_resume {
-                self.sessions
-                    .keys()
-                    .filter(|id| !self.guests.ready(**id))
-                    .count()
+                others.filter(|id| !self.guests.ready(**id)).count()
                     >= cfg
                         .max_pending
                         .unwrap_or(self.config.max_concurrent_sessions)
             } else {
-                self.sessions.len() >= self.config.max_concurrent_sessions
+                others.count() >= self.config.max_concurrent_sessions
             };
             if at_capacity {
-                self.reject_session_at_capacity(session_id, envelope.route_id)
-                    .await?;
-                return Ok(());
+                return self.reject_session_at_capacity(session_id);
             }
 
             tracing::info!(session = %session_id, "New client session created");
             self.sessions.insert(
                 session_id,
-                SessionState::new(self.default_game_codec, self.config.rate_limit_burst),
+                SessionState::new(
+                    peer.identity,
+                    self.default_game_codec,
+                    self.config.rate_limit_burst,
+                ),
             );
         }
 
@@ -999,56 +1109,32 @@ where
 
         // Dispatch based on route_id: control messages (<100) vs game messages (>=100)
         if envelope.route_id < GAME_MESSAGES_START {
-            self.handle_control_message(session_id, envelope).await
+            self.handle_control_message(session_id, envelope)
         } else {
-            self.handle_game_message(session_id, envelope).await
+            self.handle_game_message(session_id, envelope)
         }
     }
 
-    /// Rejects an unknown session when the admission limit is full.
-    ///
-    /// HELLO receives the protocol-level `ServerFull` response. DISCONNECT is
-    /// always sent afterwards so transport and reliability decorators can
-    /// release any state they created before the envelope reached the server.
-    async fn reject_session_at_capacity(
-        &mut self,
-        session_id: SessionId,
-        route_id: u16,
-    ) -> Result<(), ServerError> {
+    /// Rejects a player because there is no free slot.
+    fn reject_session_at_capacity(&mut self, session_id: SessionId) -> Result<(), ServerError> {
         tracing::warn!(
             session = %session_id,
-            route_id,
             active_sessions = self.sessions.len(),
             max_concurrent_sessions = self.config.max_concurrent_sessions,
             "Rejecting new session: server is full"
         );
-
-        let hello_result = if route_id == routes::HELLO {
-            let hello_error = HelloError {
+        self.reject_hello(
+            session_id,
+            &HelloError {
                 reason: ErrorReason::ServerFull,
                 message: "Server connection limit reached".to_string(),
                 expected_schema_hash: 0,
-            };
-            self.send_control_message(session_id, routes::HELLO_ERROR, &hello_error)
-                .await
-        } else {
-            Ok(())
-        };
-
-        let disconnect = Disconnect {
-            reason: DisconnectReason::Overloaded,
-            message: "Server connection limit reached".to_string(),
-        };
-        let disconnect_result = self
-            .send_control_message(session_id, routes::DISCONNECT, &disconnect)
-            .await;
-
-        hello_result?;
-        disconnect_result
+            },
+        )
     }
 
     /// Handles control messages (route_id < 100)
-    async fn handle_control_message(
+    fn handle_control_message(
         &mut self,
         session_id: SessionId,
         envelope: Envelope,
@@ -1058,23 +1144,23 @@ where
         if envelope.route_id == routes::MESSAGE_DROPPED {
             return self.handle_message_dropped(session_id, envelope);
         }
-        self.dispatch_control(session_id, envelope).await
+        self.dispatch_control(session_id, envelope)
     }
 
     /// Dispatches a control message to its handler.
-    async fn dispatch_control(
+    fn dispatch_control(
         &mut self,
         session_id: SessionId,
         envelope: Envelope,
     ) -> Result<(), ServerError> {
         match envelope.route_id {
-            routes::HELLO => self.handle_hello(session_id, envelope).await,
-            routes::RESUME_REQUEST => self.handle_resume_request(session_id, envelope).await,
-            routes::SNAPSHOT_APPLIED => self.handle_snapshot_applied(session_id, envelope).await,
-            routes::AUTH_REQUEST => self.handle_auth_request(session_id, envelope).await,
-            routes::DISCONNECT => self.handle_disconnect(session_id, envelope).await,
-            routes::PING => self.handle_ping(session_id, envelope).await,
-            routes::PONG => self.handle_pong(session_id, envelope).await,
+            routes::HELLO => self.handle_hello(session_id, envelope),
+            routes::RESUME_REQUEST => self.handle_resume_request(session_id, envelope),
+            routes::SNAPSHOT_APPLIED => self.handle_snapshot_applied(session_id, envelope),
+            routes::AUTH_REQUEST => self.handle_auth_request(session_id, envelope),
+            routes::DISCONNECT => self.handle_disconnect(session_id, envelope),
+            routes::PING => self.handle_ping(session_id, envelope),
+            routes::PONG => self.handle_pong(session_id, envelope),
             _ => {
                 tracing::warn!(session = %session_id, route_id = envelope.route_id, "Unknown control message");
                 Ok(())
@@ -1107,7 +1193,7 @@ where
     /// the loop and delivered messages are already in-order; the replay window is
     /// bypassed there (`config.reliability.is_some()`). Over an unreliable/legacy
     /// transport this applies wall-clock TTL + the replay-tolerance window.
-    async fn handle_game_message(
+    fn handle_game_message(
         &mut self,
         session_id: SessionId,
         envelope: Envelope,
@@ -1123,7 +1209,7 @@ where
         // With a reliability link present, the link already deduped/ordered — skip
         // the security replay window (its retransmits are legitimate duplicates).
         if self.config.reliability.is_some() {
-            return self.accept_game_message(session_id, envelope).await;
+            return self.accept_game_message(session_id, envelope);
         }
 
         // Legacy path (no reliability): wall-clock TTL + replay protection.
@@ -1143,33 +1229,12 @@ where
                 "Message too old (TTL expired)"
             );
 
-            let disconnect = Disconnect {
-                reason: DisconnectReason::MessageTooOld,
-                message: format!(
-                    "Message age {}ms exceeds TTL {}ms",
-                    age.as_millis(),
-                    self.config.message_ttl.as_millis()
-                ),
-            };
-            let disconnect_payload = self
-                .control_codec
-                .encode(&disconnect)
-                .map_err(|e| ServerError::CodecError(e.to_string()))?;
-            let disconnect_envelope = Envelope::new_simple(
-                CURRENT_PROTOCOL_VERSION,
-                self.control_codec.id(),
-                0,
-                routes::DISCONNECT,
-                0,
-                EnvelopeFlags::RELIABLE,
-                disconnect_payload,
+            let message = format!(
+                "Message age {}ms exceeds TTL {}ms",
+                age.as_millis(),
+                self.config.message_ttl.as_millis()
             );
-
-            let _ = self
-                .outgoing_tx
-                .send(SessionEnvelope::new(session_id, disconnect_envelope))
-                .await;
-            self.retire_session(session_id, true);
+            self.close_session(session_id, DisconnectReason::MessageTooOld, message, true);
             return Ok(());
         }
 
@@ -1191,29 +1256,8 @@ where
                     "Replay attack detected: duplicate msg_id within tolerance window"
                 );
 
-                let disconnect = Disconnect {
-                    reason: DisconnectReason::ReplayAttack,
-                    message: format!("Duplicate message ID: {}", envelope.msg_id),
-                };
-                let disconnect_payload = self
-                    .control_codec
-                    .encode(&disconnect)
-                    .map_err(|e| ServerError::CodecError(e.to_string()))?;
-                let disconnect_envelope = Envelope::new_simple(
-                    CURRENT_PROTOCOL_VERSION,
-                    self.control_codec.id(),
-                    0,
-                    routes::DISCONNECT,
-                    0,
-                    EnvelopeFlags::RELIABLE,
-                    disconnect_payload,
-                );
-
-                let _ = self
-                    .outgoing_tx
-                    .send(SessionEnvelope::new(session_id, disconnect_envelope))
-                    .await;
-                self.retire_session(session_id, true);
+                let message = format!("Duplicate message ID: {msg_id}");
+                self.close_session(session_id, DisconnectReason::ReplayAttack, message, true);
                 return Ok(());
             }
 
@@ -1229,32 +1273,13 @@ where
                 "Message ID too old (beyond tolerance window)"
             );
 
-            let disconnect = Disconnect {
-                reason: DisconnectReason::ProtocolViolation,
-                message: format!(
-                    "Message ID {} too old (last_received: {})",
-                    msg_id, last_received
-                ),
-            };
-            let disconnect_payload = self
-                .control_codec
-                .encode(&disconnect)
-                .map_err(|e| ServerError::CodecError(e.to_string()))?;
-            let disconnect_envelope = Envelope::new_simple(
-                CURRENT_PROTOCOL_VERSION,
-                self.control_codec.id(),
-                0,
-                routes::DISCONNECT,
-                0,
-                EnvelopeFlags::RELIABLE,
-                disconnect_payload,
+            let message = format!("Message ID {msg_id} too old (last_received: {last_received})");
+            self.close_session(
+                session_id,
+                DisconnectReason::ProtocolViolation,
+                message,
+                true,
             );
-
-            let _ = self
-                .outgoing_tx
-                .send(SessionEnvelope::new(session_id, disconnect_envelope))
-                .await;
-            self.retire_session(session_id, true);
             return Ok(());
         }
 
@@ -1264,12 +1289,12 @@ where
             .saturating_sub(self.config.replay_tolerance_window);
         session_state.received_recent_ids.retain(|&id| id >= min_id);
 
-        self.accept_game_message(session_id, envelope).await
+        self.accept_game_message(session_id, envelope)
     }
 
     /// Applies rate limiting + auth/state checks and queues a delivered game
     /// message as a [`GameEvent::GameMessage`].
-    async fn accept_game_message(
+    fn accept_game_message(
         &mut self,
         session_id: SessionId,
         mut envelope: Envelope,
@@ -1297,31 +1322,13 @@ where
                 "Rate limit exceeded"
             );
 
-            // Disconnect client for rate limit violation
-            let disconnect = Disconnect {
-                reason: DisconnectReason::RateLimitExceeded,
-                message: "Too many messages per second".to_string(),
-            };
-            let disconnect_payload = self
-                .control_codec
-                .encode(&disconnect)
-                .map_err(|e| ServerError::CodecError(e.to_string()))?;
-            let disconnect_envelope = Envelope::new_simple(
-                CURRENT_PROTOCOL_VERSION,
-                self.control_codec.id(),
-                0,
-                routes::DISCONNECT,
-                0,
-                EnvelopeFlags::RELIABLE,
-                disconnect_payload,
+            let message = "Too many messages per second".to_string();
+            self.close_session(
+                session_id,
+                DisconnectReason::RateLimitExceeded,
+                message,
+                true,
             );
-
-            let _ = self
-                .outgoing_tx
-                .send(SessionEnvelope::new(session_id, disconnect_envelope))
-                .await;
-            self.retire_session(session_id, true);
-
             return Ok(());
         }
 
@@ -1374,7 +1381,7 @@ where
     }
 
     /// Handles HELLO message from client
-    async fn handle_hello(
+    fn handle_hello(
         &mut self,
         session_id: SessionId,
         envelope: Envelope,
@@ -1415,19 +1422,20 @@ where
                 session_id,
                 routes::RESUME_ERROR,
                 &ResumeError::Unsupported,
-            )
-            .await?;
+            )?;
             return Ok(());
         }
-        if !hello.guest_resume
-            && self.config.guest_resume.is_some()
-            && self.guests.len() + self.sessions.values().filter(|s| !s.guest_resume).count()
-                > self.config.max_concurrent_sessions
-        {
-            self.reject_session_at_capacity(session_id, routes::HELLO)
-                .await?;
-            self.retire_session(session_id, true);
-            return Ok(());
+        let replaced = self.same_player(session_id, &self.sessions[&session_id].identity);
+        if !hello.guest_resume && self.config.guest_resume.is_some() {
+            let taken =
+                self.guests.len() + self.sessions.values().filter(|s| !s.guest_resume).count();
+            let freed = replaced
+                .iter()
+                .filter(|id| !self.sessions[*id].guest_resume || self.guests.player(**id).is_some())
+                .count();
+            if taken - freed > self.config.max_concurrent_sessions {
+                return self.reject_session_at_capacity(session_id);
+            }
         }
         self.sessions.get_mut(&session_id).unwrap().guest_resume = hello.guest_resume;
 
@@ -1448,7 +1456,7 @@ where
                 ),
                 expected_schema_hash: 0,
             };
-            return self.reject_hello(session_id, &hello_error).await;
+            return self.reject_hello(session_id, &hello_error);
         }
 
         // Get session state and update game codec
@@ -1501,7 +1509,7 @@ where
                         expected_schema_hash: server_schema_hash,
                     };
 
-                    return self.reject_hello(session_id, &hello_error).await;
+                    return self.reject_hello(session_id, &hello_error);
                 }
 
                 tracing::debug!(
@@ -1510,6 +1518,17 @@ where
                     server_schema_hash = format!("{:#018x}", server_schema_hash),
                     "Schema validation passed (or skipped)"
                 );
+
+                // The same player connected again: the newer connection wins. A guest
+                // that asks to resume can still claim the state of the older one.
+                for old in replaced {
+                    self.close_session(
+                        old,
+                        DisconnectReason::Replaced,
+                        "You joined from another place".to_string(),
+                        !hello.guest_resume,
+                    );
+                }
 
                 // Send HELLO_OK with the session ID
                 let available_auth_methods = self
@@ -1526,8 +1545,7 @@ where
                     reliability: server_reliability,
                 };
 
-                self.send_reliable_control_message(session_id, routes::HELLO_OK, &hello_ok)
-                    .await?;
+                self.send_reliable_control_message(session_id, routes::HELLO_OK, &hello_ok)?;
 
                 // Transition to Connected state for this session
                 let session_state = self.sessions.get_mut(&session_id).ok_or_else(|| {
@@ -1556,7 +1574,7 @@ where
                     expected_schema_hash: 0, // Not relevant for version mismatch
                 };
 
-                return self.reject_hello(session_id, &hello_error).await;
+                return self.reject_hello(session_id, &hello_error);
             }
         }
 
@@ -1565,24 +1583,22 @@ where
 
     /// Tells a client why it cannot join and frees its slot at once. Waiting for
     /// the HELLO timeout would keep a small server full of outdated clients.
-    async fn reject_hello(
+    fn reject_hello(
         &mut self,
         session_id: SessionId,
         error: &HelloError,
     ) -> Result<(), ServerError> {
-        self.retire_session(session_id, true);
-        self.send_control_message(session_id, routes::HELLO_ERROR, error)
-            .await?;
-        let disconnect = Disconnect {
-            reason: DisconnectReason::ProtocolError,
-            message: "Handshake rejected".to_string(),
+        self.send_control_message(session_id, routes::HELLO_ERROR, error)?;
+        let reason = match error.reason {
+            ErrorReason::ServerFull => DisconnectReason::Overloaded,
+            _ => DisconnectReason::ProtocolError,
         };
-        self.send_control_message(session_id, routes::DISCONNECT, &disconnect)
-            .await
+        self.close_session(session_id, reason, error.message.clone(), true);
+        Ok(())
     }
 
     /// Handles AUTH_REQUEST message from client
-    async fn handle_auth_request(
+    fn handle_auth_request(
         &mut self,
         session_id: SessionId,
         envelope: Envelope,
@@ -1607,15 +1623,14 @@ where
         tracing::info!(session = %session_id, method = %auth_request.method, "AUTH_REQUEST received");
 
         // Check if auth provider is available
-        let Some(ref auth_provider) = self.auth_provider else {
+        let Some(auth_provider) = self.auth_provider.clone() else {
             tracing::warn!(session = %session_id, "AUTH_REQUEST received but no auth provider configured");
             let auth_response = AuthResponse {
                 success: false,
                 session_id: None,
                 error_message: Some("Authentication not supported".to_string()),
             };
-            self.send_control_message(session_id, routes::AUTH_RESPONSE, &auth_response)
-                .await?;
+            self.send_control_message(session_id, routes::AUTH_RESPONSE, &auth_response)?;
             return Ok(());
         };
 
@@ -1629,14 +1644,30 @@ where
             .transition_to(ConnectionState::AuthPending)
             .map_err(|e| ServerError::InvalidStateTransition(e.to_string()))?;
 
-        // Call auth provider
-        match auth_provider
-            .authenticate(&auth_request.method, &auth_request.credentials)
-            .await
-        {
-            Ok(auth_result) => {
-                use kudel_protocol::auth::AuthResult;
+        let results = self.auth_tx.clone();
+        tokio::spawn(async move {
+            let AuthRequest {
+                method,
+                credentials,
+            } = auth_request;
+            let result = auth_provider.authenticate(&method, &credentials).await;
+            let _ = results.send((session_id, result));
+        });
+        Ok(())
+    }
 
+    /// Completes authentication once the provider has answered.
+    fn finish_auth(
+        &mut self,
+        session_id: SessionId,
+        result: kudel_protocol::Result<AuthResult>,
+    ) -> Result<(), ServerError> {
+        // The client may have left in the meantime.
+        if !self.sessions.contains_key(&session_id) {
+            return Ok(());
+        }
+        match result {
+            Ok(auth_result) => {
                 match auth_result {
                     AuthResult::Success {
                         session_id: auth_session_id,
@@ -1653,8 +1684,7 @@ where
                             session_id,
                             routes::AUTH_RESPONSE,
                             &auth_response,
-                        )
-                        .await?;
+                        )?;
 
                         // Transition to Authorized state for this session
                         let session_state =
@@ -1683,11 +1713,14 @@ where
                             session_id,
                             routes::AUTH_RESPONSE,
                             &auth_response,
-                        )
-                        .await?;
+                        )?;
 
-                        // Transition back to Closed (reject connection) and remove session
-                        self.retire_session(session_id, true);
+                        self.close_session(
+                            session_id,
+                            DisconnectReason::AuthenticationFailed,
+                            "Authentication failed".to_string(),
+                            true,
+                        );
                         tracing::info!(session = %session_id, "Session removed after auth failure");
                     }
                 }
@@ -1701,11 +1734,14 @@ where
                     session_id: None,
                     error_message: Some(format!("Authentication error: {}", e)),
                 };
-                self.send_control_message(session_id, routes::AUTH_RESPONSE, &auth_response)
-                    .await?;
+                self.send_control_message(session_id, routes::AUTH_RESPONSE, &auth_response)?;
 
-                // Remove session after auth error
-                self.retire_session(session_id, true);
+                self.close_session(
+                    session_id,
+                    DisconnectReason::AuthenticationFailed,
+                    "Authentication error".to_string(),
+                    true,
+                );
                 tracing::info!(session = %session_id, "Session removed after auth error");
             }
         }
@@ -1714,7 +1750,7 @@ where
     }
 
     /// Handles DISCONNECT message from client
-    async fn handle_disconnect(
+    fn handle_disconnect(
         &mut self,
         session_id: SessionId,
         envelope: Envelope,
@@ -1730,13 +1766,14 @@ where
             "DISCONNECT received from client"
         );
 
+        self.outbox.push_back(TransportCommand::Close(session_id));
         self.retire_session(session_id, disconnect.reason != DisconnectReason::Timeout);
 
         Ok(())
     }
 
     /// Handles PING message from client
-    async fn handle_ping(
+    fn handle_ping(
         &mut self,
         session_id: SessionId,
         envelope: Envelope,
@@ -1752,14 +1789,13 @@ where
         let pong = Pong {
             timestamp: ping.timestamp,
         };
-        self.send_control_message(session_id, routes::PONG, &pong)
-            .await?;
+        self.send_control_message(session_id, routes::PONG, &pong)?;
 
         Ok(())
     }
 
     /// Handles PONG message from client
-    async fn handle_pong(
+    fn handle_pong(
         &mut self,
         session_id: SessionId,
         envelope: Envelope,
@@ -1787,7 +1823,7 @@ where
     }
 
     /// Sends a control message to a specific client
-    async fn send_control_message<T: serde::Serialize>(
+    fn send_control_message<T: serde::Serialize>(
         &mut self,
         session_id: SessionId,
         route_id: u16,
@@ -1808,11 +1844,10 @@ where
             payload_bytes,
         );
 
-        let session_envelope = SessionEnvelope::new(session_id, envelope);
-        self.outgoing_tx
-            .send(session_envelope)
-            .await
-            .map_err(|_| ServerError::ChannelSendError)?;
+        self.outbox
+            .push_back(TransportCommand::Send(SessionEnvelope::new(
+                session_id, envelope,
+            )));
 
         Ok(())
     }
@@ -1947,11 +1982,11 @@ where
             payload_bytes,
         );
 
-        let session_envelope = SessionEnvelope::new(session_id, envelope);
-        self.outgoing_tx
-            .send(session_envelope)
-            .await
-            .map_err(|_| ServerError::ChannelSendError)?;
+        self.outbox
+            .push_back(TransportCommand::Send(SessionEnvelope::new(
+                session_id, envelope,
+            )));
+        self.flush().await?;
 
         tracing::debug!(
             route_id = T::ROUTE_ID,
@@ -2022,7 +2057,7 @@ where
     /// is sent `ReliableOrdered` (the `ReliableServerLink` decorator assigns the
     /// control sequence number, tracks + ACKs it); otherwise a bare `RELIABLE` bit
     /// with `msg_id` 0 (the transport itself — TCP — guarantees delivery).
-    async fn send_reliable_control_message<T: serde::Serialize>(
+    fn send_reliable_control_message<T: serde::Serialize>(
         &mut self,
         session_id: SessionId,
         route_id: u16,
@@ -2049,10 +2084,10 @@ where
             payload_bytes,
         );
 
-        self.outgoing_tx
-            .send(SessionEnvelope::new(session_id, envelope))
-            .await
-            .map_err(|_| ServerError::ChannelSendError)?;
+        self.outbox
+            .push_back(TransportCommand::Send(SessionEnvelope::new(
+                session_id, envelope,
+            )));
 
         Ok(())
     }
@@ -2064,6 +2099,9 @@ pub enum ServerError {
     #[error("Failed to send envelope through channel")]
     ChannelSendError,
 
+    #[error("The transport stopped")]
+    TransportClosed,
+
     #[error("Invalid message: {0}")]
     InvalidMessage(String),
 
@@ -2072,12 +2110,6 @@ pub enum ServerError {
 
     #[error("Codec error: {0}")]
     CodecError(String),
-
-    #[error("HELLO handshake timeout")]
-    HelloTimeout,
-
-    #[error("Connection timeout - no messages received")]
-    ConnectionTimeout,
 
     #[error("Compression error: {0}")]
     CompressionError(String),
@@ -2095,31 +2127,36 @@ pub enum ServerError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::{commands, events, Commands, Events};
     use bytes::Bytes;
+    use kudel_protocol::CloseReason;
     use kudel_protocol::{messages::routes, ConnectionState, Envelope, EnvelopeFlags};
     use std::time::Duration;
-    use tokio::sync::mpsc;
+
+    impl Server {
+        /// Ticks until there is an event or nothing is left to process.
+        async fn turn(&mut self) -> Result<Option<GameEvent>, ServerError> {
+            loop {
+                let event = self.tick().await?;
+                if event.is_some() || self.incoming_rx.is_empty() {
+                    return Ok(event);
+                }
+            }
+        }
+    }
 
     /// Helper: Creates a test server with default config
-    fn create_test_server() -> (
-        Server<NoCompressor, NoEncryptor>,
-        mpsc::Sender<SessionEnvelope>,
-        mpsc::Receiver<SessionEnvelope>,
-    ) {
-        let (incoming_tx, incoming_rx) = mpsc::channel(10);
-        let (outgoing_tx, outgoing_rx) = mpsc::channel(10);
+    fn create_test_server() -> (Server<NoCompressor, NoEncryptor>, Events, Commands) {
+        let (incoming_tx, incoming_rx) = events(10);
+        let (outgoing_tx, outgoing_rx) = commands(10);
         let server = Server::new(incoming_rx, outgoing_tx);
         (server, incoming_tx, outgoing_rx)
     }
 
     /// Helper: Creates a reliability-enabled test server.
-    fn create_reliable_test_server() -> (
-        Server<NoCompressor, NoEncryptor>,
-        mpsc::Sender<SessionEnvelope>,
-        mpsc::Receiver<SessionEnvelope>,
-    ) {
-        let (incoming_tx, incoming_rx) = mpsc::channel(50);
-        let (outgoing_tx, outgoing_rx) = mpsc::channel(50);
+    fn create_reliable_test_server() -> (Server<NoCompressor, NoEncryptor>, Events, Commands) {
+        let (incoming_tx, incoming_rx) = events(50);
+        let (outgoing_tx, outgoing_rx) = commands(50);
         let config = ServerConfig {
             reliability: Some(ReliabilityConfig::default()),
             retransmit_tick: Duration::from_millis(10),
@@ -2213,8 +2250,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_server_new() {
-        let (_incoming_tx, incoming_rx) = mpsc::channel(10);
-        let (outgoing_tx, _outgoing_rx) = mpsc::channel(10);
+        let (_incoming_tx, incoming_rx) = events(10);
+        let (outgoing_tx, _outgoing_rx) = commands(10);
 
         let server = Server::new(incoming_rx, outgoing_tx);
 
@@ -2240,7 +2277,7 @@ mod tests {
         incoming_tx.send(hello_envelope).await.unwrap();
 
         // Process HELLO message
-        let event = server.tick().await.unwrap();
+        let event = server.turn().await.unwrap();
 
         // Should emit PlayerConnected event
         assert!(matches!(event, Some(GameEvent::PlayerConnected(_))));
@@ -2249,8 +2286,8 @@ mod tests {
 
     #[tokio::test]
     async fn session_limit_rejects_new_client_and_reuses_released_slot() {
-        let (incoming_tx, incoming_rx) = mpsc::channel(10);
-        let (outgoing_tx, mut outgoing_rx) = mpsc::channel(10);
+        let (incoming_tx, incoming_rx) = events(10);
+        let (outgoing_tx, mut outgoing_rx) = commands(10);
         let config = ServerConfig {
             max_concurrent_sessions: 1,
             ..Default::default()
@@ -2273,7 +2310,7 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(
-            server.tick().await.unwrap(),
+            server.turn().await.unwrap(),
             Some(GameEvent::PlayerConnected(session_id)) if session_id == first
         ));
         assert_eq!(
@@ -2286,7 +2323,7 @@ mod tests {
             .send(create_hello_envelope(rejected))
             .await
             .unwrap();
-        assert!(server.tick().await.unwrap().is_none());
+        assert!(server.turn().await.unwrap().is_none());
 
         let hello_error = outgoing_rx.recv().await.unwrap();
         assert_eq!(hello_error.session_id, rejected);
@@ -2313,7 +2350,7 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(
-            server.tick().await.unwrap(),
+            server.turn().await.unwrap(),
             Some(GameEvent::PlayerDisconnected(session_id)) if session_id == first
         ));
         assert_eq!(server.client_count(), 0);
@@ -2323,62 +2360,277 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(
-            server.tick().await.unwrap(),
+            server.turn().await.unwrap(),
             Some(GameEvent::PlayerConnected(session_id)) if session_id == rejected
         ));
         assert_eq!(server.client_count(), 1);
     }
 
+    fn small_server(max_concurrent_sessions: usize) -> (Server, Events, Commands) {
+        let (mut server, tx, rx) = create_test_server();
+        server.config.max_concurrent_sessions = max_concurrent_sessions;
+        (server, tx, rx)
+    }
+
     #[tokio::test]
-    async fn connecting_session_occupies_slot_and_unknown_disconnect_is_ignored() {
-        let (incoming_tx, incoming_rx) = mpsc::channel(10);
-        let (outgoing_tx, mut outgoing_rx) = mpsc::channel(10);
-        let config = ServerConfig {
-            max_concurrent_sessions: 1,
-            ..Default::default()
+    async fn connection_without_hello_does_not_take_a_slot() {
+        let (mut server, tx, mut rx) = small_server(1);
+        let silent = SessionId::new_v4();
+        tx.open(silent, PeerIdentity::Anonymous).await;
+        let player = SessionId::new_v4();
+        let event = tick_with(&mut server, &tx, create_hello_envelope(player)).await;
+        assert!(matches!(event, Some(GameEvent::PlayerConnected(id)) if id == player));
+
+        // A connection that leaves before HELLO is closed without further ado.
+        while rx.0.try_recv().is_ok() {}
+        tick_with(&mut server, &tx, create_disconnect_envelope(silent)).await;
+        assert!(matches!(rx.0.try_recv(), Ok(TransportCommand::Close(id)) if id == silent));
+        assert!(server.pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn closed_connection_ends_the_session_once_and_for_good() {
+        let (mut server, tx, mut rx) = create_test_server();
+        let session = SessionId::new_v4();
+        tick_with(&mut server, &tx, create_hello_envelope(session)).await;
+        while rx.0.try_recv().is_ok() {}
+
+        for reason in [CloseReason::TimedOut, CloseReason::PeerLeft] {
+            let closed = TransportEvent::Closed {
+                session_id: session,
+                reason,
+            };
+            tx.0.send(closed).await.unwrap();
+        }
+        // Late messages, HELLO included, must not bring the session back.
+        for late in [
+            create_disconnect_envelope(session),
+            create_hello_envelope(session),
+        ] {
+            tx.0.send(TransportEvent::Message(late)).await.unwrap();
+        }
+        let event = server.turn().await.unwrap();
+        assert!(matches!(event, Some(GameEvent::PlayerDisconnected(id)) if id == session));
+        assert!(server.turn().await.unwrap().is_none());
+        assert_eq!(server.client_count(), 0);
+        assert!(rx.0.try_recv().is_err(), "nobody is left to talk to");
+    }
+
+    #[tokio::test]
+    async fn every_ended_session_is_closed_in_the_transport() {
+        let (mut server, tx, mut rx) = create_test_server();
+        let leaving = SessionId::new_v4();
+        tick_with(&mut server, &tx, create_hello_envelope(leaving)).await;
+        tick_with(&mut server, &tx, create_disconnect_envelope(leaving)).await;
+        let kicked = SessionId::new_v4();
+        tick_with(&mut server, &tx, create_hello_envelope(kicked)).await;
+        server
+            .disconnect_session(kicked, DisconnectReason::ClientRequested, "bye".into())
+            .await
+            .unwrap();
+
+        let mut closed = Vec::new();
+        while let Ok(command) = rx.0.try_recv() {
+            match command {
+                TransportCommand::Close(id) => closed.push(id),
+                TransportCommand::Send(message) => assert!(!closed.contains(&message.session_id)),
+            }
+        }
+        assert_eq!(closed, vec![leaving, kicked]);
+    }
+
+    #[tokio::test]
+    async fn same_verified_player_replaces_the_old_session_even_when_full() {
+        let (mut server, tx, mut rx) = small_server(1);
+        let alice = PeerIdentity::verified("steam", "1");
+        let (old, new) = (SessionId::new_v4(), SessionId::new_v4());
+        for id in [old, new] {
+            tx.open(id, alice.clone()).await;
+            let hello = TransportEvent::Message(create_hello_envelope(id));
+            tx.0.send(hello).await.unwrap();
+        }
+        let mut events = Vec::new();
+        while let Some(event) = server.turn().await.unwrap() {
+            events.push(event);
+        }
+        assert!(
+            matches!(events[..], [
+                GameEvent::PlayerConnected(a),
+                GameEvent::PlayerDisconnected(b),
+                GameEvent::PlayerConnected(c),
+            ] if (a, b, c) == (old, old, new)),
+            "{events:?}"
+        );
+        assert_eq!(server.peer_identity(new), Some(&alice));
+        assert_eq!(server.peer_identity(old), None);
+
+        let mut reasons = Vec::new();
+        while let Ok(message) = rx.try_recv() {
+            if message.envelope.route_id == routes::DISCONNECT {
+                let text: Disconnect = serde_json::from_slice(&message.envelope.payload).unwrap();
+                reasons.push((message.session_id, text.reason));
+            }
+        }
+        assert_eq!(reasons, vec![(old, DisconnectReason::Replaced)]);
+
+        // Somebody else still does not fit in.
+        let bob = SessionId::new_v4();
+        tx.open(bob, PeerIdentity::verified("steam", "2")).await;
+        let hello = TransportEvent::Message(create_hello_envelope(bob));
+        tx.0.send(hello).await.unwrap();
+        assert!(server.turn().await.unwrap().is_none());
+        assert_eq!(server.get_active_sessions(), vec![new]);
+    }
+
+    #[tokio::test]
+    async fn outdated_client_cannot_kick_the_same_player() {
+        let (mut server, tx, _rx) = small_server(1);
+        let alice = PeerIdentity::verified("steam", "1");
+        let (playing, outdated) = (SessionId::new_v4(), SessionId::new_v4());
+        tx.open(playing, alice.clone()).await;
+        let hello = TransportEvent::Message(create_hello_envelope(playing));
+        tx.0.send(hello).await.unwrap();
+        server.turn().await.unwrap();
+
+        let mut message = create_hello_envelope(outdated);
+        let mut hello: Hello = serde_json::from_slice(&message.envelope.payload).unwrap();
+        (hello.protocol_version, hello.min_protocol_version) = (0x0100, 0x0100);
+        message.envelope.payload = serde_json::to_vec(&hello).unwrap().into();
+        tx.open(outdated, alice).await;
+        tx.0.send(TransportEvent::Message(message)).await.unwrap();
+        assert!(server.turn().await.unwrap().is_none());
+        assert_eq!(server.get_active_sessions(), vec![playing]);
+    }
+
+    #[tokio::test]
+    async fn anonymous_players_never_replace_each_other() {
+        let (mut server, tx, _rx) = create_test_server();
+        for _ in 0..2 {
+            tick_with(&mut server, &tx, create_hello_envelope(SessionId::new_v4())).await;
+        }
+        assert_eq!(server.client_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn game_decides_who_may_join() {
+        let (mut server, tx, mut rx) = create_test_server();
+        server.set_admission(|player| match player {
+            PeerIdentity::Verified { .. } => Ok(()),
+            _ => Err("Friends only".into()),
+        });
+        let stranger = SessionId::new_v4();
+        assert!(tick_with(&mut server, &tx, create_hello_envelope(stranger))
+            .await
+            .is_none());
+        assert_eq!(server.client_count(), 0);
+        let answer = rx.try_recv().unwrap();
+        let error: HelloError = serde_json::from_slice(&answer.envelope.payload).unwrap();
+        assert_eq!(error.reason, ErrorReason::Refused);
+        assert_eq!(error.message, "Friends only");
+    }
+
+    /// Answers only when told to, and rejects everybody.
+    struct SlowAuth(Arc<tokio::sync::Notify>);
+
+    #[async_trait::async_trait]
+    impl AuthProvider for SlowAuth {
+        async fn authenticate(&self, _: &str, _: &[u8]) -> kudel_protocol::Result<AuthResult> {
+            self.0.notified().await;
+            Ok(AuthResult::Failure {
+                error_message: "no".into(),
+            })
+        }
+        fn supported_methods(&self) -> Vec<String> {
+            vec!["slow".into()]
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_authentication_does_not_hold_up_others() {
+        let (mut server, tx, mut rx) = create_test_server();
+        let answer = Arc::new(tokio::sync::Notify::new());
+        server.auth_provider = Some(Arc::new(SlowAuth(answer.clone())));
+        server.config.auth_required = true;
+
+        let slow = SessionId::new_v4();
+        tick_with(&mut server, &tx, create_hello_envelope(slow)).await;
+        let mut request = create_hello_envelope(slow);
+        request.envelope.route_id = routes::AUTH_REQUEST;
+        let body = AuthRequest {
+            method: "slow".into(),
+            credentials: vec![],
         };
-        let mut server = Server::with_full_config(
-            incoming_rx,
-            outgoing_tx,
-            CodecType::from_id(1).unwrap(),
-            CodecType::from_id(1).unwrap(),
-            config,
-            None,
-            None,
-            NoCompressor,
-            NoEncryptor,
-        );
+        request.envelope.payload = serde_json::to_vec(&body).unwrap().into();
+        tick_with(&mut server, &tx, request).await;
 
-        let connecting = SessionId::new_v4();
-        server.sessions.insert(
-            connecting,
-            SessionState::new(CodecType::from_id(1).unwrap(), 150),
-        );
+        let other = SessionId::new_v4();
+        let event = tick_with(&mut server, &tx, create_hello_envelope(other)).await;
+        assert!(matches!(event, Some(GameEvent::PlayerConnected(id)) if id == other));
 
-        let rejected = SessionId::new_v4();
-        incoming_tx
-            .send(create_hello_envelope(rejected))
-            .await
-            .unwrap();
-        assert!(server.tick().await.unwrap().is_none());
-        assert_eq!(server.client_count(), 1);
-        assert_eq!(
-            outgoing_rx.recv().await.unwrap().envelope.route_id,
-            routes::HELLO_ERROR
-        );
-        assert_eq!(
-            outgoing_rx.recv().await.unwrap().envelope.route_id,
-            routes::DISCONNECT
-        );
+        while rx.0.try_recv().is_ok() {}
+        answer.notify_one();
+        while server.client_count() == 2 {
+            server.tick().await.unwrap();
+        }
+        let routes_sent: Vec<_> = [rx.try_recv().unwrap(), rx.try_recv().unwrap()]
+            .map(|message| message.envelope.route_id)
+            .into();
+        assert_eq!(routes_sent, [routes::AUTH_RESPONSE, routes::DISCONNECT]);
+        assert!(matches!(rx.0.try_recv(), Ok(TransportCommand::Close(id)) if id == slow));
+    }
 
-        let unknown = SessionId::new_v4();
-        incoming_tx
-            .send(create_disconnect_envelope(unknown))
-            .await
-            .unwrap();
-        assert!(server.tick().await.unwrap().is_none());
-        assert_eq!(server.client_count(), 1);
-        assert!(outgoing_rx.try_recv().is_err());
+    #[tokio::test]
+    async fn cancelled_tick_loses_nothing() {
+        let (tx, incoming_rx) = events(10);
+        let (outgoing_tx, mut rx) = commands(1);
+        let mut server = Server::new(incoming_rx, outgoing_tx.clone());
+        // The transport is stuck, so the answer to HELLO has nowhere to go.
+        let filler = TransportCommand::Close(SessionId::nil());
+        outgoing_tx.send(filler).await.unwrap();
+        let session = SessionId::new_v4();
+        tx.send(create_hello_envelope(session)).await.unwrap();
+        for _ in 0..5 {
+            let tick = tokio::time::timeout(Duration::from_millis(20), server.tick());
+            assert!(!matches!(tick.await, Ok(Ok(Some(_)))) || server.client_count() == 1);
+        }
+
+        assert!(matches!(rx.0.try_recv(), Ok(TransportCommand::Close(_))));
+        let mut server = server;
+        tokio::spawn(async move {
+            loop {
+                server.tick().await.unwrap();
+            }
+        });
+        let answer = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+        assert_eq!(answer.unwrap().unwrap().envelope.route_id, routes::HELLO_OK);
+    }
+
+    #[tokio::test]
+    async fn server_keeps_reading_while_the_transport_is_full() {
+        // The transport refuses to take commands until its own events are read.
+        let (tx, incoming_rx) = events(1);
+        let (outgoing_tx, mut rx) = commands(1);
+        let mut server = Server::new(incoming_rx, outgoing_tx);
+        let transport = async {
+            for _ in 0..50 {
+                tx.send(create_hello_envelope(SessionId::new_v4()))
+                    .await
+                    .unwrap();
+            }
+            for _ in 0..50 {
+                rx.recv().await.unwrap();
+            }
+        };
+        let ticking = async {
+            loop {
+                server.tick().await.unwrap();
+            }
+        };
+        tokio::select! {
+            () = transport => {}
+            () = ticking => {}
+            () = tokio::time::sleep(Duration::from_secs(5)) => panic!("deadlock"),
+        }
     }
 
     #[tokio::test]
@@ -2399,8 +2651,8 @@ mod tests {
             .unwrap();
 
         // Process both HELLO messages
-        server.tick().await.unwrap();
-        server.tick().await.unwrap();
+        server.turn().await.unwrap();
+        server.turn().await.unwrap();
 
         let active_sessions = server.get_active_sessions();
         assert_eq!(active_sessions.len(), 2);
@@ -2422,7 +2674,7 @@ mod tests {
             .send(create_hello_envelope(session_id))
             .await
             .unwrap();
-        server.tick().await.unwrap();
+        server.turn().await.unwrap();
 
         // After HELLO, session should be in Connected state
         let state = server.get_session_state(session_id);
@@ -2431,19 +2683,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_server_tick_no_events() {
-        let (_incoming_tx, incoming_rx) = mpsc::channel(10);
-        let (outgoing_tx, _outgoing_rx) = mpsc::channel(10);
-        let mut server = Server::new(incoming_rx, outgoing_tx);
-
-        // Close incoming channel to simulate shutdown
-        drop(_incoming_tx);
-
-        // tick() should return None when all channels are closed
-        let result = tokio::time::timeout(Duration::from_millis(100), server.tick()).await;
-        assert!(result.is_ok());
-        let event = result.unwrap().unwrap();
-        assert!(event.is_none());
+    async fn stopped_transport_is_reported() {
+        let (mut server, tx, _rx) = create_test_server();
+        drop(tx);
+        let error = loop {
+            if let Err(error) = server.tick().await {
+                break error;
+            }
+        };
+        assert!(matches!(error, ServerError::TransportClosed));
     }
 
     #[tokio::test]
@@ -2459,7 +2707,7 @@ mod tests {
             .unwrap();
 
         // Process HELLO - should return PlayerConnected event
-        let event = server.tick().await.unwrap();
+        let event = server.turn().await.unwrap();
         assert!(matches!(
             event,
             Some(GameEvent::PlayerConnected(sid)) if sid == session_id
@@ -2476,17 +2724,17 @@ mod tests {
     /// Sends one control message and returns the event `tick()` produced for it.
     async fn tick_with(
         server: &mut Server,
-        tx: &mpsc::Sender<SessionEnvelope>,
+        tx: &Events,
         message: SessionEnvelope,
     ) -> Option<GameEvent> {
         tx.send(message).await.unwrap();
         loop {
             // Skip the periodic tick, which may win the race.
             let event = server
-                .tick()
+                .turn()
                 .await
                 .expect("one session must not stop the server");
-            if event.is_some() || tx.capacity() == tx.max_capacity() {
+            if event.is_some() || tx.is_empty() {
                 return event;
             }
         }
@@ -2552,9 +2800,9 @@ mod tests {
             hello.min_protocol_version = 0x0100;
         };
         let other_schema = |hello: &mut Hello| hello.schema_hash = 1;
-        let edits: [(&dyn Fn(&mut Hello), ErrorReason); 2] = [
-            (&old_version, ErrorReason::VersionMismatch),
-            (&other_schema, ErrorReason::SchemaMismatch),
+        let edits = [
+            (old_version as fn(&mut Hello), ErrorReason::VersionMismatch),
+            (other_schema, ErrorReason::SchemaMismatch),
         ];
         for (edit, reason) in edits {
             let (mut server, tx, mut outgoing_rx) = create_test_server();
@@ -2606,7 +2854,7 @@ mod tests {
             .await
             .unwrap();
         let error = loop {
-            if let Err(error) = server.tick().await {
+            if let Err(error) = server.turn().await {
                 break error;
             }
         };
@@ -2624,7 +2872,7 @@ mod tests {
             .send(create_hello_envelope(session_id))
             .await
             .unwrap();
-        server.tick().await.unwrap();
+        server.turn().await.unwrap();
 
         assert_eq!(server.client_count(), 1);
 
@@ -2664,7 +2912,7 @@ mod tests {
             .send(create_hello_envelope(session_id))
             .await
             .unwrap();
-        server.tick().await.unwrap();
+        server.turn().await.unwrap();
 
         // Send a game message (route_id >= 100)
         let game_envelope = Envelope::new_simple(
@@ -2683,7 +2931,7 @@ mod tests {
             .unwrap();
 
         // Process game message
-        let event = server.tick().await.unwrap();
+        let event = server.turn().await.unwrap();
 
         // Should emit GameMessage event
         assert!(matches!(
@@ -2694,8 +2942,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_server_hello_timeout() {
-        let (_incoming_tx, incoming_rx) = mpsc::channel(10);
-        let (outgoing_tx, mut outgoing_rx) = mpsc::channel(10);
+        let (incoming_tx, incoming_rx) = events(10);
+        let (outgoing_tx, mut outgoing_rx) = commands(10);
 
         // Create config with very short HELLO timeout
         let config = ServerConfig {
@@ -2715,23 +2963,18 @@ mod tests {
             NoEncryptor,
         );
 
-        // Manually add a session in Connecting state
         let session_id = SessionId::new_v4();
-        server.sessions.insert(
-            session_id,
-            SessionState::new(CodecType::from_id(1).unwrap(), 150),
-        );
-
-        assert_eq!(server.client_count(), 1);
+        incoming_tx.open(session_id, PeerIdentity::Anonymous).await;
+        server.turn().await.unwrap();
+        assert_eq!(server.pending.len(), 1);
 
         // Wait for timeout + periodic check
         tokio::time::sleep(Duration::from_millis(1100)).await;
 
         // Process periodic tasks (should remove timed-out session)
-        let event = server.tick().await.unwrap();
+        let event = server.turn().await.unwrap();
 
-        // Session should be removed due to HELLO timeout
-        assert_eq!(server.client_count(), 0);
+        assert!(server.pending.is_empty());
         assert!(event.is_none(), "the player never joined: {event:?}");
 
         // Timeout cleanup must flow down to transport/reliability layers.
@@ -2756,7 +2999,7 @@ mod tests {
             .send(create_hello_envelope(session_id))
             .await
             .unwrap();
-        server.tick().await.unwrap();
+        server.turn().await.unwrap();
 
         // Initially no RTT measured
         assert!(server.get_session_rtt(session_id).is_none());
@@ -2785,7 +3028,7 @@ mod tests {
             .send(SessionEnvelope::new(session_id, pong_envelope))
             .await
             .unwrap();
-        server.tick().await.unwrap();
+        server.turn().await.unwrap();
 
         // Now RTT should be measured
         let rtt = server.get_session_rtt(session_id);
@@ -2804,7 +3047,7 @@ mod tests {
             .send(create_hello_envelope_reliable(session_id, false))
             .await
             .unwrap();
-        server.tick().await.unwrap();
+        server.turn().await.unwrap();
 
         // Server should reply HELLO_ERROR and drop the session.
         let se = tokio::time::timeout(Duration::from_secs(1), outgoing_rx.recv())
@@ -2844,7 +3087,7 @@ mod tests {
         });
         let server_task = tokio::spawn(async move {
             loop {
-                if server.tick().await.is_err() {
+                if server.turn().await.is_err() {
                     break;
                 }
             }

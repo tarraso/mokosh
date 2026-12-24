@@ -506,7 +506,7 @@ impl<F> ReconnectingClient<F> {
                 result = &mut client_loop => {
                     let failure = match result {
                         Ok(ClientExit::LocalDisconnect) => break Attempt::Stopped,
-                        Ok(ClientExit::IncomingClosed) => ReconnectFailure::IncomingClosed,
+                        Ok(ClientExit::IncomingClosed | ClientExit::TransportClosed(_)) => ReconnectFailure::IncomingClosed,
                         Ok(ClientExit::ServerDisconnect(disconnect)) => ReconnectFailure::ServerDisconnect(disconnect),
                         Err(error) => error.into(),
                     };

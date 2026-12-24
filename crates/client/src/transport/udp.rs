@@ -29,6 +29,7 @@ use kudel_protocol::{
     EPOCH_SESSION, SESSION_RANDOM_SIZE,
 };
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::UdpSocket;
 
 /// Maximum size of a single inbound UDP datagram (64 KiB).
@@ -157,6 +158,9 @@ impl Transport for UdpClient {
         // datagram (proof the server has the session keys); tolerates handshake loss.
         let mut outbound_epoch1 = false;
 
+        // The first socket error and when to give up because of it.
+        let mut failure: Option<(String, tokio::time::Instant)> = None;
+
         loop {
             tokio::select! {
                 recv_result = socket.recv(&mut buf) => {
@@ -223,7 +227,7 @@ impl Transport for UdpClient {
                                                     error = %e,
                                                     "Failed to resend UDP address response"
                                                 );
-                                                return Err(UdpClientError::SocketError(e.to_string()));
+                                                failure.get_or_insert_with(|| fail_soon(&e));
                                             }
                                             continue;
                                         }
@@ -319,7 +323,7 @@ impl Transport for UdpClient {
                                                 error = %e,
                                                 "Failed to send UDP address response"
                                             );
-                                            return Err(UdpClientError::SocketError(e.to_string()));
+                                            failure.get_or_insert_with(|| fail_soon(&e));
                                         }
                                         continue;
                                     }
@@ -345,12 +349,14 @@ impl Transport for UdpClient {
                         }
                         Err(e) => {
                             tracing::error!(error = %e, "UDP receive error");
-                            return Err(UdpClientError::SocketError(e.to_string()));
+                            failure.get_or_insert_with(|| fail_soon(&e));
                         }
                     }
                 }
 
-                outgoing = outgoing_rx.recv() => {
+                error = give_up(&failure) => return Err(UdpClientError::SocketError(error)),
+
+                outgoing = outgoing_rx.recv(), if failure.is_none() => {
                     let Some(envelope) = outgoing else { break; };
                     if envelope.route_id == routes::HELLO {
                         pending_hello = Some(envelope.clone());
@@ -389,20 +395,37 @@ impl Transport for UdpClient {
                         Some(bytes) => {
                             if let Err(e) = socket.send(&bytes).await {
                                 tracing::error!(error = %e, "Failed to send datagram");
-                                return Err(UdpClientError::SocketError(e.to_string()));
+                                failure.get_or_insert_with(|| fail_soon(&e));
                             }
                         }
                         None => tracing::error!("Failed to seal outgoing UDP datagram"),
                     }
                 }
-
-                else => {
-                    break;
-                }
             }
         }
 
         Ok(())
+    }
+}
+
+/// How long to keep reading after a socket error. A server that shuts down closes
+/// its port right after its DISCONNECT, and the system reports the closed port
+/// before it hands over that last datagram.
+const LAST_DATAGRAMS: Duration = Duration::from_millis(50);
+
+fn fail_soon(error: &std::io::Error) -> (String, tokio::time::Instant) {
+    let deadline = tokio::time::Instant::now() + LAST_DATAGRAMS;
+    (error.to_string(), deadline)
+}
+
+/// Resolves with the socket error once it is time to give up.
+async fn give_up(failure: &Option<(String, tokio::time::Instant)>) -> String {
+    match failure {
+        Some((error, deadline)) => {
+            tokio::time::sleep_until(*deadline).await;
+            error.clone()
+        }
+        None => std::future::pending().await,
     }
 }
 

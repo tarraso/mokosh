@@ -13,7 +13,7 @@ use kudel_protocol::encryption::NoEncryptor;
 use kudel_protocol::messages::{routes, Hello};
 use kudel_protocol::{
     CodecType, Envelope, ReliabilityConfig, ReliabilityMode, SessionEnvelope, SessionId,
-    CURRENT_PROTOCOL_VERSION,
+    TransportCommand, TransportEvent, CURRENT_PROTOCOL_VERSION,
 };
 use kudel_protocol_derive::GameMessage;
 use kudel_server::transport::ReliableServerLink;
@@ -60,10 +60,11 @@ async fn server_to_client_reliable_ordered_survives_loss() {
     let sid = SessionId::new_v4();
 
     // Client -> Server (Envelope) and Server -> Client (Envelope) wires, plus the
-    // transport-side SessionEnvelope channels feeding the server's ReliableServerLink.
+    // transport-side channels feeding the server's ReliableServerLink.
     let (c2s_tx, mut c2s_rx) = mpsc::channel::<Envelope>(256);
-    let (t_in_tx, t_in_rx) = mpsc::channel::<SessionEnvelope>(256);
-    let (t_out_tx, mut t_out_rx) = mpsc::channel::<SessionEnvelope>(256);
+    let (t_in_tx, t_in_rx) = mpsc::channel::<TransportEvent>(256);
+    t_in_tx.send(opened(sid)).await.unwrap();
+    let (t_out_tx, mut t_out_rx) = mpsc::channel::<TransportCommand>(256);
     let (s2c_tx, s2c_rx) = mpsc::channel::<Envelope>(256);
     let (game_tx, mut game_rx) = mpsc::channel::<Envelope>(256);
 
@@ -75,14 +76,21 @@ async fn server_to_client_reliable_ordered_survives_loss() {
             if n.is_multiple_of(4) {
                 continue; // dropped
             }
-            if t_in_tx.send(SessionEnvelope::new(sid, env)).await.is_err() {
+            if t_in_tx
+                .send(TransportEvent::Message(SessionEnvelope::new(sid, env)))
+                .await
+                .is_err()
+            {
                 break;
             }
         }
     });
     tokio::spawn(async move {
         let mut n = 0usize;
-        while let Some(se) = t_out_rx.recv().await {
+        while let Some(command) = t_out_rx.recv().await {
+            let TransportCommand::Send(se) = command else {
+                continue;
+            };
             n += 1;
             if n.is_multiple_of(4) {
                 continue; // dropped
@@ -198,6 +206,13 @@ async fn server_to_client_reliable_ordered_survives_loss() {
     );
 }
 
+fn opened(session_id: SessionId) -> TransportEvent {
+    TransportEvent::Opened {
+        session_id,
+        identity: Default::default(),
+    }
+}
+
 /// A reliable message to a peer that never ACKs must be retransmitted several
 /// times and then reported as dropped once its TTL elapses.
 #[tokio::test]
@@ -205,15 +220,19 @@ async fn server_retransmits_then_drops_unacked_message() {
     let sid = SessionId::new_v4();
 
     // Transport-side channels (below the reliability decorator).
-    let (t_in_tx, t_in_rx) = mpsc::channel::<SessionEnvelope>(256);
-    let (t_out_tx, mut t_out_rx) = mpsc::channel::<SessionEnvelope>(256);
+    let (t_in_tx, t_in_rx) = mpsc::channel::<TransportEvent>(256);
+    t_in_tx.send(opened(sid)).await.unwrap();
+    let (t_out_tx, mut t_out_rx) = mpsc::channel::<TransportCommand>(256);
 
     // Count how many times the game message (route 300) hits the wire — the
     // decorator retransmits it since the peer never ACKs, until it gives up (TTL).
     let game_sends = Arc::new(AtomicUsize::new(0));
     let game_sends_drain = game_sends.clone();
     tokio::spawn(async move {
-        while let Some(se) = t_out_rx.recv().await {
+        while let Some(command) = t_out_rx.recv().await {
+            let TransportCommand::Send(se) = command else {
+                continue;
+            };
             if se.envelope.route_id == 300 {
                 game_sends_drain.fetch_add(1, Ordering::SeqCst);
             }
@@ -304,7 +323,9 @@ async fn server_retransmits_then_drops_unacked_message() {
         Bytes::from(serde_json::to_vec(&hello).unwrap()),
     );
     t_in_tx
-        .send(SessionEnvelope::new(sid, hello_env))
+        .send(TransportEvent::Message(SessionEnvelope::new(
+            sid, hello_env,
+        )))
         .await
         .unwrap();
 
