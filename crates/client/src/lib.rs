@@ -1403,3 +1403,8 @@ mod featureless_tests {
         });
     }
 }
+
+/// Compiles the code in the README.
+#[cfg(all(doctest, feature = "native", not(feature = "wasm")))]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

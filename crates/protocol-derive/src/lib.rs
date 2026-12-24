@@ -81,7 +81,6 @@ fn extract_route_id(input: &DeriveInput) -> u16 {
 /// - Struct name changes
 /// - Field name changes
 /// - Field type changes
-/// - Field order changes (implicitly, via iteration)
 fn calculate_schema_hash(input: &DeriveInput) -> u64 {
     let struct_name = input.ident.to_string();
     let mut hash = simple_hash(&struct_name);
@@ -137,3 +136,8 @@ mod tests {
         assert_ne!(hash1, hash2);
     }
 }
+
+/// Compiles the code in the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

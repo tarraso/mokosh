@@ -32,7 +32,7 @@ The Envelope wraps all network messages and provides:
 
 The envelope uses a fixed 34-byte header followed by variable-length payload:
 
-```
+```text
 ┌─────────────────┬──────┬───────────┐
 │ protocol_version│ u16  │  2 bytes  │
 ├─────────────────┼──────┼───────────┤
@@ -138,6 +138,8 @@ let hello = Hello {
 Flags can be combined using bitwise OR:
 
 ```rust
+use kudel_protocol::EnvelopeFlags;
+
 let flags = EnvelopeFlags::RELIABLE | EnvelopeFlags::ENCRYPTED;
 ```
 

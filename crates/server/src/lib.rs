@@ -2844,3 +2844,8 @@ mod tests {
 
 #[cfg(test)]
 mod resume_tests;
+
+/// Compiles the code in the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
