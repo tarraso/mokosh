@@ -1,13 +1,13 @@
 //! Logical guest lookup at varying server populations; transport identity changes
 //! must not turn the per-input ownership check into a scan of retained guests.
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
-use mokosh_protocol::{
+use kudel_protocol::{
     messages::{routes, Hello},
     resume::ResumeRequest,
     CodecType, Envelope, EnvelopeFlags, SessionEnvelope, SessionId, CURRENT_PROTOCOL_VERSION,
     MIN_PROTOCOL_VERSION,
 };
-use mokosh_server::{Server, ServerConfig};
+use kudel_server::{Server, ServerConfig};
 use tokio::sync::mpsc;
 
 fn bench_session_routing(c: &mut Criterion) {
@@ -34,8 +34,8 @@ fn bench_session_routing(c: &mut Criterion) {
                 },
                 None,
                 None,
-                mokosh_protocol::compression::NoCompressor,
-                mokosh_protocol::encryption::NoEncryptor,
+                kudel_protocol::compression::NoCompressor,
+                kudel_protocol::encryption::NoEncryptor,
             );
             let mut target = SessionId::nil();
             for index in 0..count {

@@ -1,7 +1,7 @@
 //! 2D Platformer Server over **UDP** with the reliability layer enabled.
 //!
 //! Same game logic as `platformer_server`, but the transport is `UdpServer`
-//! (unreliable datagrams) with Mokosh's reliability layer turned on. The HELLO
+//! (unreliable datagrams) with Kudel's reliability layer turned on. The HELLO
 //! handshake and reliable game messages survive packet loss; unreliable inputs
 //! are delivered best-effort.
 //!
@@ -11,16 +11,16 @@
 //! cargo run --example platformer_client_udp
 //! ```
 
-use mokosh_examples_shared::platformer::{PlatformerSimulation, PlayerInput, Simulation};
-use mokosh_examples_shared::DEMO_UDP_PSK;
-use mokosh_protocol::compression::NoCompressor;
-use mokosh_protocol::encryption::NoEncryptor;
-use mokosh_protocol::{
+use kudel_examples_shared::platformer::{PlatformerSimulation, PlayerInput, Simulation};
+use kudel_examples_shared::DEMO_UDP_PSK;
+use kudel_protocol::compression::NoCompressor;
+use kudel_protocol::encryption::NoEncryptor;
+use kudel_protocol::{
     resume::ResumeSnapshot, CodecType, GameMessage, ReliabilityConfig, ReliabilityMode,
 };
-use mokosh_server::transport::udp::UdpServer;
-use mokosh_server::transport::ReliableServerLink;
-use mokosh_server::{GameEvent, Server, ServerConfig};
+use kudel_server::transport::udp::UdpServer;
+use kudel_server::transport::ReliableServerLink;
+use kudel_server::{GameEvent, Server, ServerConfig};
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -123,8 +123,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             snapshot_id += 1;
                             let state = platformer_sim.snapshot();
                             server.supply_resume_snapshot(player_id, session_id, ResumeSnapshot {
-                                snapshot_id, route_id: mokosh_examples_shared::platformer::GameState::ROUTE_ID,
-                                schema_hash: mokosh_examples_shared::platformer::GameState::SCHEMA_HASH,
+                                snapshot_id, route_id: kudel_examples_shared::platformer::GameState::ROUTE_ID,
+                                schema_hash: kudel_examples_shared::platformer::GameState::SCHEMA_HASH,
                                 codec_id: 1, payload: serde_json::to_vec(&state)?,
                             }).await?;
                         }

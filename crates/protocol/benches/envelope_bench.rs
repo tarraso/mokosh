@@ -4,7 +4,7 @@
 
 use bytes::Bytes;
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
-use mokosh_protocol::{Envelope, EnvelopeFlags, CURRENT_PROTOCOL_VERSION};
+use kudel_protocol::{Envelope, EnvelopeFlags, CURRENT_PROTOCOL_VERSION};
 
 /// Benchmark: Envelope encoding (header serialization to 34 bytes)
 fn bench_envelope_encode(c: &mut Criterion) {

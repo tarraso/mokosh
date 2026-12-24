@@ -1,5 +1,5 @@
 [package]
-name = "mokosh-server"
+name = "kudel-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,11 +8,11 @@ authors.workspace = true
 
 [features]
 default = []
-quic = ["mokosh-protocol/quic", "quinn"]
+quic = ["kudel-protocol/quic", "quinn"]
 
 [dependencies]
-mokosh-protocol = { path = "../protocol" }
-mokosh-client = { path = "../client" }
+kudel-protocol = { path = "../protocol" }
+kudel-client = { path = "../client" }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "macros", "net"] }
 thiserror = { workspace = true }
 bytes = { workspace = true }

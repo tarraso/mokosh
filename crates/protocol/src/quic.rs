@@ -45,12 +45,12 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{timeout, timeout_at, Instant};
 
-const ALPN: &[u8] = b"mokosh/1";
+const ALPN: &[u8] = b"kudel/1";
 
 /// TLS server name sent by clients. Identity comes from the fingerprint, so the
 /// name is a constant and is never checked.
 #[doc(hidden)]
-pub const SERVER_NAME: &str = "mokosh";
+pub const SERVER_NAME: &str = "kudel";
 
 /// Concurrent oversized unreliable messages; more than this are dropped.
 const MAX_UNRELIABLE_STREAMS: usize = 16;

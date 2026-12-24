@@ -1,15 +1,15 @@
-//! # Mokosh Server
+//! # Kudel Server
 //!
-//! Server-side event loop for Mokosh protocol with event-based API.
+//! Server-side event loop for Kudel protocol with event-based API.
 //!
 //! Uses `tick()` method for non-blocking event processing.
 
 pub mod resume;
 pub mod transport;
-use mokosh_protocol::{resume::*, PlayerId};
+use kudel_protocol::{resume::*, PlayerId};
 use resume::Guests;
 
-use mokosh_protocol::{
+use kudel_protocol::{
     auth::AuthProvider,
     compression::{CompressionType, Compressor, NoCompressor},
     encryption::{EncryptionType, Encryptor, NoEncryptor},
@@ -613,8 +613,8 @@ where
     /// # Example
     ///
     /// ```no_run
-    /// # use mokosh_server::Server;
-    /// # use mokosh_protocol::SessionId;
+    /// # use kudel_server::Server;
+    /// # use kudel_protocol::SessionId;
     /// # use tokio::sync::mpsc;
     /// # #[tokio::main]
     /// # async fn main() {
@@ -677,7 +677,7 @@ where
     /// # Example
     ///
     /// ```no_run
-    /// use mokosh_server::{Server, GameEvent};
+    /// use kudel_server::{Server, GameEvent};
     /// use tokio::sync::mpsc;
     /// use std::time::Duration;
     ///
@@ -754,8 +754,8 @@ where
     /// # Example
     ///
     /// ```no_run
-    /// use mokosh_server::Server;
-    /// use mokosh_protocol::GameMessage;
+    /// use kudel_server::Server;
+    /// use kudel_protocol::GameMessage;
     /// use serde::{Serialize, Deserialize};
     /// use tokio::sync::mpsc;
     ///
@@ -779,7 +779,7 @@ where
     ///     server.broadcast(GameState { tick: 123 }).await.unwrap();
     /// }
     /// ```
-    pub async fn broadcast<T: mokosh_protocol::GameMessage + Clone>(
+    pub async fn broadcast<T: kudel_protocol::GameMessage + Clone>(
         &mut self,
         message: T,
     ) -> Result<(), ServerError> {
@@ -1584,7 +1584,7 @@ where
             .await
         {
             Ok(auth_result) => {
-                use mokosh_protocol::auth::AuthResult;
+                use kudel_protocol::auth::AuthResult;
 
                 match auth_result {
                     AuthResult::Success {
@@ -1774,8 +1774,8 @@ where
     /// # Example
     ///
     /// ```no_run
-    /// use mokosh_server::Server;
-    /// use mokosh_protocol::{GameMessage, SessionId};
+    /// use kudel_server::Server;
+    /// use kudel_protocol::{GameMessage, SessionId};
     /// use serde::{Serialize, Deserialize};
     /// use tokio::sync::mpsc;
     ///
@@ -1812,7 +1812,7 @@ where
     /// - Schema hash is automatically set from `T::SCHEMA_HASH`
     /// - Message is serialized with the correct game codec
     /// - Message ID is auto-incremented
-    pub async fn send_message<T: mokosh_protocol::GameMessage>(
+    pub async fn send_message<T: kudel_protocol::GameMessage>(
         &mut self,
         session_id: SessionId,
         message: T,
@@ -1833,7 +1833,7 @@ where
     /// The mode is encoded into the envelope flags. For reliable modes, when the
     /// server has reliability enabled, the message is tracked for retransmission
     /// until acknowledged or until `ttl` elapses (then [`GameEvent::MessageDropped`]).
-    pub async fn send_message_with<T: mokosh_protocol::GameMessage>(
+    pub async fn send_message_with<T: kudel_protocol::GameMessage>(
         &mut self,
         session_id: SessionId,
         message: T,
@@ -1917,7 +1917,7 @@ where
     }
 
     /// Sends a game message with guaranteed, ordered delivery (default TTL).
-    pub async fn send_reliable<T: mokosh_protocol::GameMessage>(
+    pub async fn send_reliable<T: kudel_protocol::GameMessage>(
         &mut self,
         session_id: SessionId,
         message: T,
@@ -1928,7 +1928,7 @@ where
     }
 
     /// Sends a game message fire-and-forget (no ACK, may be lost).
-    pub async fn send_unreliable<T: mokosh_protocol::GameMessage>(
+    pub async fn send_unreliable<T: kudel_protocol::GameMessage>(
         &mut self,
         session_id: SessionId,
         message: T,
@@ -1939,7 +1939,7 @@ where
     }
 
     /// Broadcasts a message to all connected clients with an explicit mode + TTL.
-    pub async fn broadcast_with<T: mokosh_protocol::GameMessage + Clone>(
+    pub async fn broadcast_with<T: kudel_protocol::GameMessage + Clone>(
         &mut self,
         message: T,
         mode: ReliabilityMode,
@@ -2045,7 +2045,7 @@ pub enum ServerError {
 mod tests {
     use super::*;
     use bytes::Bytes;
-    use mokosh_protocol::{messages::routes, ConnectionState, Envelope, EnvelopeFlags};
+    use kudel_protocol::{messages::routes, ConnectionState, Envelope, EnvelopeFlags};
     use std::time::Duration;
     use tokio::sync::mpsc;
 
@@ -2090,8 +2090,8 @@ mod tests {
 
     /// Helper: Creates a reliable (sequenced) HELLO envelope with the given reliability flag.
     fn create_hello_envelope_reliable(session_id: SessionId, reliability: bool) -> SessionEnvelope {
-        use mokosh_protocol::messages::Hello;
-        use mokosh_protocol::CURRENT_PROTOCOL_VERSION;
+        use kudel_protocol::messages::Hello;
+        use kudel_protocol::CURRENT_PROTOCOL_VERSION;
 
         let hello = Hello {
             guest_resume: false,
@@ -2116,8 +2116,8 @@ mod tests {
 
     /// Helper: Creates a HELLO envelope
     fn create_hello_envelope(session_id: SessionId) -> SessionEnvelope {
-        use mokosh_protocol::messages::Hello;
-        use mokosh_protocol::CURRENT_PROTOCOL_VERSION;
+        use kudel_protocol::messages::Hello;
+        use kudel_protocol::CURRENT_PROTOCOL_VERSION;
 
         let hello = Hello {
             guest_resume: false,
@@ -2574,7 +2574,7 @@ mod tests {
         assert!(server.get_session_rtt(session_id).is_none());
 
         // Simulate PONG response (sets RTT)
-        use mokosh_protocol::messages::Pong;
+        use kudel_protocol::messages::Pong;
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()

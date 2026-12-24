@@ -9,18 +9,16 @@
 //! cargo run --features quic --example platformer_client_quic -- 127.0.0.1:8080 <fingerprint>
 //! ```
 
-use mokosh_client::reconnect::{
+use kudel_client::reconnect::{
     ReconnectConfig, ReconnectSendError, ReconnectState, ReconnectingClient,
 };
-use mokosh_client::transport::quic::QuicClient;
-use mokosh_client::{Client, ClientConfig};
-use mokosh_examples_shared::platformer::{
-    GameState, PlatformerSimulation, PlayerInput, Simulation,
-};
-use mokosh_protocol::compression::NoCompressor;
-use mokosh_protocol::encryption::NoEncryptor;
-use mokosh_protocol::quic::CertificateFingerprint;
-use mokosh_protocol::{CodecType, GameMessage, ReliabilityConfig, ReliabilityMode};
+use kudel_client::transport::quic::QuicClient;
+use kudel_client::{Client, ClientConfig};
+use kudel_examples_shared::platformer::{GameState, PlatformerSimulation, PlayerInput, Simulation};
+use kudel_protocol::compression::NoCompressor;
+use kudel_protocol::encryption::NoEncryptor;
+use kudel_protocol::quic::CertificateFingerprint;
+use kudel_protocol::{CodecType, GameMessage, ReliabilityConfig, ReliabilityMode};
 use std::time::Duration;
 
 const DEMO_SECS: u64 = 120;

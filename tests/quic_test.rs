@@ -1,25 +1,25 @@
 //! End-to-end tests of the QUIC transport over real loopback sockets.
 
 use bytes::Bytes;
-use mokosh_client::reconnect::{
+use kudel_client::reconnect::{
     ReconnectConfig, ReconnectError, ReconnectState, ReconnectingClient,
 };
-use mokosh_client::transport::quic::{QuicClient, QuicClientError};
-use mokosh_client::transport::Transport;
-use mokosh_client::{Client, ClientConfig};
-use mokosh_protocol::compression::NoCompressor;
-use mokosh_protocol::encryption::NoEncryptor;
-use mokosh_protocol::messages::{routes, Disconnect, DisconnectReason};
-use mokosh_protocol::quic::{CertificateFingerprint, QuicConfig, QuicError, QuicIdentity};
-use mokosh_protocol::resume::ResumeSnapshot;
-use mokosh_protocol::{
+use kudel_client::transport::quic::{QuicClient, QuicClientError};
+use kudel_client::transport::Transport;
+use kudel_client::{Client, ClientConfig};
+use kudel_protocol::compression::NoCompressor;
+use kudel_protocol::encryption::NoEncryptor;
+use kudel_protocol::messages::{routes, Disconnect, DisconnectReason};
+use kudel_protocol::quic::{CertificateFingerprint, QuicConfig, QuicError, QuicIdentity};
+use kudel_protocol::resume::ResumeSnapshot;
+use kudel_protocol::{
     CodecType, Envelope, EnvelopeFlags, GameMessage, ReliabilityConfig, ReliabilityMode,
     SessionEnvelope, SessionId, CURRENT_PROTOCOL_VERSION,
 };
-use mokosh_protocol_derive::GameMessage;
-use mokosh_server::transport::admission::SessionRateLimitConfig;
-use mokosh_server::transport::quic::QuicServer;
-use mokosh_server::{GameEvent, Server, ServerConfig};
+use kudel_protocol_derive::GameMessage;
+use kudel_server::transport::admission::SessionRateLimitConfig;
+use kudel_server::transport::quic::QuicServer;
+use kudel_server::{GameEvent, Server, ServerConfig};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::time::Duration;

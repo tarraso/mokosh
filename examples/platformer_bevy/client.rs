@@ -13,9 +13,9 @@
 
 use bevy::prelude::*;
 use bytes::Bytes;
-use mokosh_client::transport::websocket::WebSocketClient;
-use mokosh_examples_shared::platformer::{GameState, PlayerInput, GROUND_Y};
-use mokosh_protocol::{
+use kudel_client::transport::websocket::WebSocketClient;
+use kudel_examples_shared::platformer::{GameState, PlayerInput, GROUND_Y};
+use kudel_protocol::{
     messages::{routes, Hello, HelloOk},
     Envelope, EnvelopeFlags, GameMessage, Transport, CURRENT_PROTOCOL_VERSION,
 };

@@ -15,13 +15,13 @@
 //! cargo run --example message_registry_demo
 //! ```
 
-use mokosh_client::Client;
-use mokosh_protocol::{
+use kudel_client::Client;
+use kudel_protocol::{
     calculate_global_schema_hash, codec::Codec, Envelope, EnvelopeFlags, GameMessage,
     MessageRegistry, SessionId, CURRENT_PROTOCOL_VERSION,
 };
-use mokosh_protocol_derive::GameMessage;
-use mokosh_server::Server;
+use kudel_protocol_derive::GameMessage;
+use kudel_server::Server;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
@@ -85,7 +85,7 @@ async fn demo_old_way() {
     };
 
     // Need to know codec, serialize manually
-    let codec = mokosh_protocol::codec::JsonCodec;
+    let codec = kudel_protocol::codec::JsonCodec;
     let payload = codec.encode(&player_input).unwrap();
 
     // Manual Envelope construction - lots of parameters to remember!
@@ -266,7 +266,7 @@ async fn demo_server_type_safe() {
 #[tokio::main]
 async fn main() {
     println!("╔══════════════════════════════════════════════════════════════╗");
-    println!("║         Mokosh Message Registry Demo                  ║");
+    println!("║         Kudel Message Registry Demo                  ║");
     println!("╚══════════════════════════════════════════════════════════════╝");
 
     demo_old_way().await;

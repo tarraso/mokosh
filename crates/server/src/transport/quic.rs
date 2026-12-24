@@ -1,16 +1,16 @@
-//! QUIC server transport. See [`mokosh_protocol::quic`] for the delivery mapping
+//! QUIC server transport. See [`kudel_protocol::quic`] for the delivery mapping
 //! and trust model.
 //!
 //! One connection is one session. A connection is identified by QUIC connection
 //! ids rather than by address, so a client that changes networks keeps it.
 
 use super::admission::{SessionAdmissionLimiter, SessionRateLimitConfig};
-use mokosh_protocol::messages::{routes, Disconnect, DisconnectReason};
-use mokosh_protocol::quic::{
+use kudel_protocol::messages::{routes, Disconnect, DisconnectReason};
+use kudel_protocol::quic::{
     drive, server_config, CertificateFingerprint, QuicConfig, QuicError, QuicIdentity, QuicSide,
     MAX_CLOSE_TIME,
 };
-use mokosh_protocol::{
+use kudel_protocol::{
     Envelope, EnvelopeFlags, SessionEnvelope, SessionId, CURRENT_PROTOCOL_VERSION,
 };
 use std::collections::HashMap;

@@ -17,7 +17,7 @@ pub mod reliable;
 pub mod browser_websocket;
 
 // Re-export the Transport trait from protocol
-pub use mokosh_protocol::Transport;
+pub use kudel_protocol::Transport;
 
 #[cfg(feature = "native")]
 pub use reliable::ReliableLink;

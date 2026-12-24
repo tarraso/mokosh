@@ -18,10 +18,10 @@ use crate::{InputBuffer, Simulation};
 /// # Example
 ///
 /// ```rust
-/// # use mokosh_simulation::{Simulation, client_predictor::ClientPredictor};
+/// # use kudel_simulation::{Simulation, client_predictor::ClientPredictor};
 /// # use serde::{Serialize, Deserialize};
-/// # use mokosh_protocol::GameMessage;
-/// # use mokosh_protocol_derive::GameMessage;
+/// # use kudel_protocol::GameMessage;
+/// # use kudel_protocol_derive::GameMessage;
 /// #
 /// # #[derive(Clone, Serialize, Deserialize, GameMessage)]
 /// # #[route_id = 100]
@@ -152,10 +152,10 @@ impl<S: Simulation> ClientPredictor<S> {
     /// # Example
     ///
     /// ```rust
-    /// # use mokosh_simulation::{Simulation, client_predictor::ClientPredictor};
+    /// # use kudel_simulation::{Simulation, client_predictor::ClientPredictor};
     /// # use serde::{Serialize, Deserialize};
-    /// # use mokosh_protocol::GameMessage;
-    /// # use mokosh_protocol_derive::GameMessage;
+    /// # use kudel_protocol::GameMessage;
+    /// # use kudel_protocol_derive::GameMessage;
     /// #
     /// # #[derive(Clone, Serialize, Deserialize, GameMessage)]
     /// # #[route_id = 100]
@@ -240,7 +240,7 @@ impl<S: Simulation> ClientPredictor<S> {
         // In a real implementation, you'd compare specific fields with thresholds
         //
         // Simple byte comparison for MVP
-        use mokosh_protocol::CodecType;
+        use kudel_protocol::CodecType;
         let codec = CodecType::from_id(2).unwrap(); // Postcard for compact comparison
 
         let predicted_bytes = codec.encode(predicted).unwrap();
@@ -283,7 +283,7 @@ impl<S: Simulation> ClientPredictor<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mokosh_protocol_derive::GameMessage;
+    use kudel_protocol_derive::GameMessage;
     use serde::{Deserialize, Serialize};
 
     #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, GameMessage)]

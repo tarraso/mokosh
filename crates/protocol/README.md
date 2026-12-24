@@ -1,10 +1,10 @@
-# mokosh-protocol
+# kudel-protocol
 
-Core protocol definitions for Mokosh networking library.
+Core protocol definitions for Kudel networking library.
 
 ## Overview
 
-This crate provides the foundational protocol layer for Mokosh, including:
+This crate provides the foundational protocol layer for Kudel, including:
 
 - **Envelope**: Wire format for all network messages with a fixed 34-byte header
 - **EnvelopeFlags**: Bitflags for message properties (RELIABLE, ENCRYPTED, COMPRESSED)
@@ -61,7 +61,7 @@ All multi-byte integers are encoded in big-endian format.
 ### Basic Envelope Usage
 
 ```rust
-use mokosh_protocol::{Envelope, EnvelopeFlags};
+use kudel_protocol::{Envelope, EnvelopeFlags};
 use bytes::Bytes;
 
 // Create an envelope
@@ -91,7 +91,7 @@ assert!(!received.is_encrypted());
 ### Version Negotiation
 
 ```rust
-use mokosh_protocol::{
+use kudel_protocol::{
     negotiate_version,
     CURRENT_PROTOCOL_VERSION,
     MIN_PROTOCOL_VERSION,
@@ -111,7 +111,7 @@ assert_eq!(negotiated, 0x0105); // Use v1.5
 ### Control Messages
 
 ```rust
-use mokosh_protocol::{Hello, messages::routes};
+use kudel_protocol::{Hello, messages::routes};
 
 // Client sends HELLO
 let hello = Hello {
@@ -154,7 +154,7 @@ Standard codec identifiers:
 The crate includes comprehensive tests:
 
 ```bash
-cargo test --package mokosh-protocol
+cargo test --package kudel-protocol
 ```
 
 Tests cover:

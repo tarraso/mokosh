@@ -1,0 +1,14 @@
+[configuration]
+
+entry_symbol = "gdext_rust_init"
+compatibility_minimum = 4.6
+reloadable = true
+
+[libraries]
+
+macos.debug = "res://../../../target/debug/libkudel_bindings.dylib"
+macos.release = "res://../../../target/release/libkudel_bindings.dylib"
+windows.debug.x86_64 = "res://../../../target/debug/kudel_bindings.dll"
+windows.release.x86_64 = "res://../../../target/release/kudel_bindings.dll"
+linux.debug.x86_64 = "res://../../../target/debug/libkudel_bindings.so"
+linux.release.x86_64 = "res://../../../target/release/libkudel_bindings.so"

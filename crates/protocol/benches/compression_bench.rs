@@ -6,7 +6,7 @@
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 
 #[cfg(feature = "compression")]
-use mokosh_protocol::compression::{Compressor, Lz4Compressor, ZstdCompressor};
+use kudel_protocol::compression::{Compressor, Lz4Compressor, ZstdCompressor};
 
 /// Helper: Create compressible test data
 #[cfg(feature = "compression")]

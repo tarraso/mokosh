@@ -7,7 +7,7 @@
 //! # Example
 //!
 //! ```
-//! use mokosh_protocol::codec_registry::CodecRegistry;
+//! use kudel_protocol::codec_registry::CodecRegistry;
 //!
 //! // Use the default registry
 //! let registry = CodecRegistry::default();

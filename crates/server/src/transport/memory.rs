@@ -2,4 +2,4 @@
 //!
 //! Re-exports the shared MemoryTransport from the client crate.
 
-pub use mokosh_client::transport::memory::{MemoryTransport, MemoryTransportError};
+pub use kudel_client::transport::memory::{MemoryTransport, MemoryTransportError};

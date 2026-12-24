@@ -1,12 +1,12 @@
 //! Integration tests for encryption and compression features
 
-use mokosh_client::Client;
-use mokosh_protocol::{
+use kudel_client::Client;
+use kudel_protocol::{
     compression::{Lz4Compressor, NoCompressor, ZstdCompressor},
     encryption::{ChaCha20Poly1305Encryptor, NoEncryptor},
     EnvelopeFlags,
 };
-use mokosh_protocol_derive::GameMessage;
+use kudel_protocol_derive::GameMessage;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 

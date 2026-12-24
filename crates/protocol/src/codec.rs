@@ -12,7 +12,7 @@
 //! # Usage
 //!
 //! ```
-//! use mokosh_protocol::codec::{Codec, JsonCodec};
+//! use kudel_protocol::codec::{Codec, JsonCodec};
 //! use bytes::Bytes;
 //! use serde::{Serialize, Deserialize};
 //!
@@ -63,7 +63,7 @@ pub trait Codec: Send + Sync {
 /// # Example
 ///
 /// ```
-/// use mokosh_protocol::codec::{Codec, JsonCodec};
+/// use kudel_protocol::codec::{Codec, JsonCodec};
 /// use serde::{Serialize, Deserialize};
 ///
 /// #[derive(Serialize, Deserialize)]
@@ -105,7 +105,7 @@ impl Codec for JsonCodec {
 /// # Example
 ///
 /// ```
-/// use mokosh_protocol::codec::{Codec, PostcardCodec};
+/// use kudel_protocol::codec::{Codec, PostcardCodec};
 /// use serde::{Serialize, Deserialize};
 ///
 /// #[derive(Serialize, Deserialize)]
@@ -147,7 +147,7 @@ impl Codec for PostcardCodec {
 /// # Example
 ///
 /// ```
-/// use mokosh_protocol::codec::RawCodec;
+/// use kudel_protocol::codec::RawCodec;
 /// use bytes::Bytes;
 ///
 /// let codec = RawCodec;

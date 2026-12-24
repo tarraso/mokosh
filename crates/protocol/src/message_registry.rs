@@ -7,7 +7,7 @@
 //! # Example
 //!
 //! ```
-//! use mokosh_protocol::message_registry::GameMessage;
+//! use kudel_protocol::message_registry::GameMessage;
 //! use serde::{Serialize, Deserialize};
 //!
 //! #[derive(Serialize, Deserialize)]
@@ -32,7 +32,7 @@ use serde::{de::DeserializeOwned, Serialize};
 /// # Example
 ///
 /// ```
-/// use mokosh_protocol::message_registry::GameMessage;
+/// use kudel_protocol::message_registry::GameMessage;
 /// use serde::{Serialize, Deserialize};
 ///
 /// #[derive(Serialize, Deserialize)]
@@ -49,7 +49,7 @@ use serde::{de::DeserializeOwned, Serialize};
 ///
 /// # Schema Hash
 ///
-/// `#[derive(GameMessage)]` from `mokosh-protocol-derive` generates a schema hash
+/// `#[derive(GameMessage)]` from `kudel-protocol-derive` generates a schema hash
 /// from the struct definition. Manual implementations can provide their own hash.
 ///
 /// Manual hash guidelines:
@@ -80,7 +80,7 @@ pub trait GameMessage: Serialize + DeserializeOwned + Send + Sync {
 /// # Example
 ///
 /// ```
-/// use mokosh_protocol::message_registry::calculate_global_schema_hash;
+/// use kudel_protocol::message_registry::calculate_global_schema_hash;
 ///
 /// let hashes = vec![
 ///     0x1111_1111_1111_1111, // PlayerInput::SCHEMA_HASH
@@ -116,7 +116,7 @@ impl MessageRegistry {
     /// # Example
     ///
     /// ```
-    /// use mokosh_protocol::message_registry::{GameMessage, MessageRegistry};
+    /// use kudel_protocol::message_registry::{GameMessage, MessageRegistry};
     /// use serde::{Serialize, Deserialize};
     ///
     /// #[derive(Serialize, Deserialize)]

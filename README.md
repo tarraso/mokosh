@@ -1,6 +1,6 @@
-# Mokosh
+# Kudel
 
-Mokosh is a Rust networking library for authoritative game servers, native clients and browser clients. The workspace includes protocol code, client and server event loops, simulation helpers, Godot bindings and runnable examples.
+Kudel is a Rust networking library for authoritative game servers, native clients and browser clients. The workspace includes protocol code, client and server event loops, simulation helpers, Godot bindings and runnable examples.
 
 ## Features
 
@@ -46,7 +46,7 @@ and confirms a fresh authoritative snapshot. Server restart or session expiry pr
 explicit failure; it never silently creates a replacement player. Resume is opt-in in the
 library and requires protected native UDP with reliability. Protocol 2.0 requires upgrading
 both endpoints.
-`mokosh_client::reconnect` provides the reusable Rust API.
+`kudel_client::reconnect` provides the reusable Rust API.
 Retries default to 10 attempts or 60 seconds per recovery episode, with exponential
 backoff and jitter. A new episode starts only after a connection stays up for 10 seconds
 (`stable_after`), so a flapping server cannot cause unbounded reconnects. Offline sends are
@@ -69,13 +69,13 @@ See the [Bevy example README](examples/platformer_bevy/README.md) for browser se
 
 | Package | Source | Responsibility |
 |---------|--------|----------------|
-| `mokosh-protocol` | [crates/protocol](crates/protocol) | Envelopes, codecs, authentication, encryption, reliability and transport traits |
-| `mokosh-protocol-derive` | [crates/protocol-derive](crates/protocol-derive) | The `GameMessage` derive macro |
-| `mokosh-server` | [crates/server](crates/server) | Authoritative server event loop and transports |
-| `mokosh-client` | [crates/client](crates/client) | Client event loop, message handles and transports |
-| `mokosh-simulation` | [crates/simulation](crates/simulation) | Prediction and reconciliation helpers |
-| `mokosh-bindings` | [crates/godot-bindings](crates/godot-bindings) | Godot `NetClient` GDExtension |
-| `mokosh-examples-shared` | [crates/examples-shared](crates/examples-shared) | Shared example messages and platformer physics |
+| `kudel-protocol` | [crates/protocol](crates/protocol) | Envelopes, codecs, authentication, encryption, reliability and transport traits |
+| `kudel-protocol-derive` | [crates/protocol-derive](crates/protocol-derive) | The `GameMessage` derive macro |
+| `kudel-server` | [crates/server](crates/server) | Authoritative server event loop and transports |
+| `kudel-client` | [crates/client](crates/client) | Client event loop, message handles and transports |
+| `kudel-simulation` | [crates/simulation](crates/simulation) | Prediction and reconciliation helpers |
+| `kudel-bindings` | [crates/godot-bindings](crates/godot-bindings) | Godot `NetClient` GDExtension |
+| `kudel-examples-shared` | [crates/examples-shared](crates/examples-shared) | Shared example messages and platformer physics |
 
 The [protocol README](crates/protocol/README.md) describes the envelope format. The UDP record format, key schedule and replay checks are documented in [udp_record.rs](crates/protocol/src/udp_record.rs). Address-validation message layouts are in [udp_validation.rs](crates/protocol/src/udp_validation.rs).
 
@@ -84,7 +84,7 @@ The [protocol README](crates/protocol/README.md) describes the envelope format. 
 ### Define a Game Message
 
 ```rust
-use mokosh_protocol_derive::GameMessage;
+use kudel_protocol_derive::GameMessage;
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, GameMessage)]
@@ -128,13 +128,13 @@ Use a current stable Rust toolchain. The Godot bindings are configured for the G
 cargo build --workspace
 
 # Godot client bindings
-cargo build -p mokosh-bindings --release
+cargo build -p kudel-bindings --release
 
 # Generated API documentation
 cargo doc --workspace --no-deps
 ```
 
-The Godot library is generated under `target/release/`: `libmokosh_bindings.dylib` on macOS, `libmokosh_bindings.so` on Linux, or `mokosh_bindings.dll` on Windows. The example's [mokosh.gdextension](examples/platformer/godot-client/mokosh.gdextension) describes its library paths.
+The Godot library is generated under `target/release/`: `libkudel_bindings.dylib` on macOS, `libkudel_bindings.so` on Linux, or `kudel_bindings.dll` on Windows. The example's [kudel.gdextension](examples/platformer/godot-client/kudel.gdextension) describes its library paths.
 
 ## Testing and Benchmarks
 
@@ -144,9 +144,9 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 
 # Individual crates and integration tests
-cargo test -p mokosh-protocol
-cargo test -p mokosh-server
-cargo test -p mokosh-client
+cargo test -p kudel-protocol
+cargo test -p kudel-server
+cargo test -p kudel-client
 cargo test --test udp_reliability_test
 cargo test --test simulation_test
 

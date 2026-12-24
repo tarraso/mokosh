@@ -1,4 +1,4 @@
-//! UDP server transport for Mokosh
+//! UDP server transport for Kudel
 //!
 //! An alternative to the WebSocket transport for latency-sensitive games.
 //!
@@ -19,7 +19,7 @@
 //!   64 KiB.
 //! - **Address validation.** The cookie exchange is mandatory and adds one RTT
 //!   to a new UDP connection. Custom clients must implement the validation
-//!   routes; Mokosh's `UdpClient` handles them automatically.
+//!   routes; Kudel's `UdpClient` handles them automatically.
 //! - **Session cleanup.** Since there is no connection-close event, the
 //!   address/session mapping is removed when a DISCONNECT envelope flows in
 //!   either direction. The server's keepalive/timeout logic emits an outbound
@@ -29,8 +29,8 @@ use super::admission::SessionAdmissionLimiter;
 #[cfg(test)]
 use super::admission::{source_network, TokenBucket};
 use bytes::Bytes;
-use mokosh_protocol::messages::routes;
-use mokosh_protocol::{
+use kudel_protocol::messages::routes;
+use kudel_protocol::{
     BootstrapRecords, Envelope, EnvelopeFlags, RecordKey, Role, SessionEnvelope, SessionId,
     SessionRecords, UdpAddressChallenge, UdpAddressResponse, EPOCH_BOOTSTRAP, EPOCH_SESSION,
     SESSION_RANDOM_SIZE, UDP_ADDRESS_COOKIE_SIZE,
@@ -252,7 +252,7 @@ impl UdpServer {
     /// window. This binds every datagram to a session, direction, and sequence, so
     /// an attacker without the key cannot replay, redirect, or reflect captured
     /// ciphertext. The client must use the same key. See
-    /// [`mokosh_protocol::udp_record`] for the full scheme and trust model.
+    /// [`kudel_protocol::udp_record`] for the full scheme and trust model.
     pub fn with_datagram_encryption(mut self, psk: [u8; 32]) -> Self {
         self.psk = Some(psk);
         self
@@ -709,7 +709,7 @@ pub enum UdpServerError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mokosh_protocol::{EnvelopeFlags, UdpAddressResponse};
+    use kudel_protocol::{EnvelopeFlags, UdpAddressResponse};
     use tokio::time::timeout;
 
     fn test_envelope(route_id: u16, msg_id: u64, payload: &'static [u8]) -> Envelope {

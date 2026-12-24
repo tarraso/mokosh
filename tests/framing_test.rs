@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use mokosh_protocol::{Envelope, EnvelopeFlags, ENVELOPE_HEADER_SIZE};
+use kudel_protocol::{Envelope, EnvelopeFlags, ENVELOPE_HEADER_SIZE};
 
 #[test]
 fn test_envelope_serialization_roundtrip() {

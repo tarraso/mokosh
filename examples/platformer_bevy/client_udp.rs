@@ -14,15 +14,15 @@
 
 use bevy::prelude::*;
 use bytes::Bytes;
-use mokosh_client::transport::udp::UdpClient;
-use mokosh_client::transport::{ReliableLink, Transport};
-use mokosh_client::{Client, ClientConfig, ClientHandle};
-use mokosh_examples_shared::platformer::{GameState, PlayerInput, GROUND_Y};
-use mokosh_examples_shared::DEMO_UDP_PSK;
-use mokosh_protocol::compression::NoCompressor;
-use mokosh_protocol::encryption::NoEncryptor;
-use mokosh_protocol::reliability::ReliabilityMode;
-use mokosh_protocol::{CodecType, Envelope, GameMessage, ReliabilityConfig};
+use kudel_client::transport::udp::UdpClient;
+use kudel_client::transport::{ReliableLink, Transport};
+use kudel_client::{Client, ClientConfig, ClientHandle};
+use kudel_examples_shared::platformer::{GameState, PlayerInput, GROUND_Y};
+use kudel_examples_shared::DEMO_UDP_PSK;
+use kudel_protocol::compression::NoCompressor;
+use kudel_protocol::encryption::NoEncryptor;
+use kudel_protocol::reliability::ReliabilityMode;
+use kudel_protocol::{CodecType, Envelope, GameMessage, ReliabilityConfig};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;

@@ -1,4 +1,4 @@
-//! Shared code for Mokosh examples
+//! Shared code for Kudel examples
 //!
 //! This crate contains game-specific simulation logic that is shared between
 //! different client and server implementations (Godot, Bevy, native).

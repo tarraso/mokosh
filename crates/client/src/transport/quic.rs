@@ -1,12 +1,12 @@
-//! QUIC client transport. See [`mokosh_protocol::quic`] for the delivery mapping
+//! QUIC client transport. See [`kudel_protocol::quic`] for the delivery mapping
 //! and trust model.
 
 use super::Transport;
 use async_trait::async_trait;
-use mokosh_protocol::quic::{
+use kudel_protocol::quic::{
     client_config, drive, CertificateFingerprint, QuicConfig, QuicError, QuicSide, SERVER_NAME,
 };
-use mokosh_protocol::Envelope;
+use kudel_protocol::Envelope;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::time::Duration;

@@ -8,13 +8,13 @@
 //! - Client authenticate() API
 //! - AUTH_REQUEST/AUTH_RESPONSE message exchange
 
-use mokosh_protocol::auth::{AuthProvider, MockAuthProvider};
-use mokosh_server::ServerConfig;
+use kudel_protocol::auth::{AuthProvider, MockAuthProvider};
+use kudel_server::ServerConfig;
 use std::sync::Arc;
 
 #[tokio::main]
 async fn main() {
-    println!("=== Mokosh Authentication Demo ===\n");
+    println!("=== Kudel Authentication Demo ===\n");
 
     // Create MockAuthProvider
     let auth_provider = Arc::new(MockAuthProvider);

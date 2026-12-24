@@ -1,8 +1,8 @@
-//! # Mokosh Simulation Layer
+//! # Kudel Simulation Layer
 //!
 //! Client-side prediction with server reconciliation for authoritative multiplayer games.
 //!
-//! This crate provides the simulation layer on top of the Mokosh protocol,
+//! This crate provides the simulation layer on top of the Kudel protocol,
 //! enabling client-side prediction, server-authoritative simulation, and automatic
 //! reconciliation when predictions diverge from reality.
 //!
@@ -15,9 +15,9 @@
 //! ## Example
 //!
 //! ```rust
-//! use mokosh_simulation::Simulation;
+//! use kudel_simulation::Simulation;
 //! use serde::{Serialize, Deserialize};
-//! use mokosh_protocol_derive::GameMessage;
+//! use kudel_protocol_derive::GameMessage;
 //!
 //! #[derive(Clone, Serialize, Deserialize, GameMessage)]
 //! #[route_id = 1]
@@ -87,9 +87,9 @@ pub mod server_simulation;
 /// # Example
 ///
 /// ```rust
-/// # use mokosh_simulation::Simulation;
+/// # use kudel_simulation::Simulation;
 /// # use serde::{Serialize, Deserialize};
-/// # use mokosh_protocol_derive::GameMessage;
+/// # use kudel_protocol_derive::GameMessage;
 /// #
 /// # #[derive(Clone, Serialize, Deserialize, GameMessage)]
 /// # #[route_id = 1]
@@ -127,13 +127,13 @@ pub mod server_simulation;
 pub trait Simulation: Clone {
     /// Input message type (e.g., PlayerInput with movement/actions)
     ///
-    /// Must implement `GameMessage` from mokosh-protocol for network transmission.
-    type Input: mokosh_protocol::GameMessage;
+    /// Must implement `GameMessage` from kudel-protocol for network transmission.
+    type Input: kudel_protocol::GameMessage;
 
     /// State snapshot type for reconciliation
     ///
     /// Must implement `GameMessage` for network transmission and `Clone` for state comparison.
-    type State: mokosh_protocol::GameMessage + Clone;
+    type State: kudel_protocol::GameMessage + Clone;
 
     /// Apply player input to the simulation
     ///

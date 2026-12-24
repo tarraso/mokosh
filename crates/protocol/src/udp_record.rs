@@ -93,6 +93,9 @@ impl Direction {
 
 /// Derives the two bootstrap (epoch-0) directional keys directly from the PSK.
 /// Returns `(k_boot_c2s, k_boot_s2c)`.
+///
+/// The `mokosh-udp` labels here and in [`session_keys`] keep the project's former
+/// name: changing them changes the keys and breaks existing peers.
 pub fn bootstrap_keys(psk: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
     (
         blake3::derive_key("mokosh-udp bootstrap c2s v1", psk),

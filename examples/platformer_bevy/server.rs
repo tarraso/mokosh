@@ -12,9 +12,9 @@
 //! cargo run --example bevy_platformer_server
 //! ```
 
-use mokosh_examples_shared::platformer::{PlatformerSimulation, PlayerInput, Simulation};
-use mokosh_server::transport::websocket::WebSocketServer;
-use mokosh_server::{GameEvent, Server};
+use kudel_examples_shared::platformer::{PlatformerSimulation, PlayerInput, Simulation};
+use kudel_server::transport::websocket::WebSocketServer;
+use kudel_server::{GameEvent, Server};
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::sync::mpsc;

@@ -1,5 +1,5 @@
 [package]
-name = "mokosh-client"
+name = "kudel-client"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,12 +8,12 @@ authors.workspace = true
 
 [features]
 default = ["native"]
-native = ["mokosh-protocol/native", "tokio", "tokio-tungstenite", "tokio/net", "tokio/rt-multi-thread", "tokio/macros", "tokio/sync", "tokio/time"]
-quic = ["native", "mokosh-protocol/quic", "quinn"]
+native = ["kudel-protocol/native", "tokio", "tokio-tungstenite", "tokio/net", "tokio/rt-multi-thread", "tokio/macros", "tokio/sync", "tokio/time"]
+quic = ["native", "kudel-protocol/quic", "quinn"]
 wasm = ["wasm-bindgen", "web-sys", "js-sys", "wasm-bindgen-futures"]
 
 [dependencies]
-mokosh-protocol = { path = "../protocol", default-features = false }
+kudel-protocol = { path = "../protocol", default-features = false }
 thiserror = { workspace = true }
 bytes = { workspace = true }
 async-trait = { workspace = true }

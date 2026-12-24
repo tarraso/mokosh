@@ -2,7 +2,7 @@
 
 use bytes::Bytes;
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
-use mokosh_protocol::codec::{Codec, JsonCodec, PostcardCodec, RawCodec};
+use kudel_protocol::codec::{Codec, JsonCodec, PostcardCodec, RawCodec};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

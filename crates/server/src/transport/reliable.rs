@@ -2,7 +2,7 @@
 //!
 //! [`ReliableServerLink`] is the server counterpart of the client's
 //! `ReliableLink`. Because the server is multi-client and its transport speaks
-//! [`SessionEnvelope`] (not the bare-`Envelope` [`Transport`](mokosh_protocol::Transport)
+//! [`SessionEnvelope`] (not the bare-`Envelope` [`Transport`](kudel_protocol::Transport)
 //! trait), it is not a `Transport` impl but a **middle task** the app drops
 //! between the transport and the [`Server`](crate::Server):
 //!
@@ -28,8 +28,8 @@
 //! `auth_required`, messages sent after HELLO but before AUTH are a documented
 //! residual gap — no example combines auth + UDP + reliability.)
 
-use mokosh_protocol::messages::{routes, GAME_MESSAGES_START};
-use mokosh_protocol::{
+use kudel_protocol::messages::{routes, GAME_MESSAGES_START};
+use kudel_protocol::{
     Bridge, CodecType, Envelope, PeerSet, ReliabilityConfig, ReliablePipe, SessionEnvelope,
     SessionId,
 };
@@ -185,7 +185,7 @@ impl PeerSet for SessionPeers {
 mod tests {
     use super::*;
     use bytes::Bytes;
-    use mokosh_protocol::{ReliabilityMode, CURRENT_PROTOCOL_VERSION};
+    use kudel_protocol::{ReliabilityMode, CURRENT_PROTOCOL_VERSION};
     use tokio::time::{sleep, timeout, Duration as TDuration};
 
     fn fast_cfg() -> ReliabilityConfig {

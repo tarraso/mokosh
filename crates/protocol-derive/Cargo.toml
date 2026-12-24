@@ -1,5 +1,5 @@
 [package]
-name = "mokosh-protocol-derive"
+name = "kudel-protocol-derive"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -15,6 +15,6 @@ quote = "1.0"
 proc-macro2 = "1.0"
 
 [dev-dependencies]
-mokosh-protocol = { path = "../protocol" }
+kudel-protocol = { path = "../protocol" }
 serde = { workspace = true }
 serde_json = { workspace = true }

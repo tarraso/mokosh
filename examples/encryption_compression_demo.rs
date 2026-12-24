@@ -1,6 +1,6 @@
 //! Encryption and Compression demonstration
 //!
-//! This example demonstrates the encryption and compression features of Mokosh.
+//! This example demonstrates the encryption and compression features of Kudel.
 //! It shows how to configure clients with different combinations of compression and encryption,
 //! and compares the resulting payload sizes.
 //!
@@ -9,12 +9,12 @@
 //! cargo run --example encryption_compression_demo
 //! ```
 
-use mokosh_client::Client;
-use mokosh_protocol::{
+use kudel_client::Client;
+use kudel_protocol::{
     compression::{Lz4Compressor, NoCompressor, ZstdCompressor},
     encryption::{ChaCha20Poly1305Encryptor, NoEncryptor},
 };
-use mokosh_protocol_derive::GameMessage;
+use kudel_protocol_derive::GameMessage;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
@@ -51,7 +51,7 @@ impl GameState {
 
 #[tokio::main]
 async fn main() {
-    println!("=== Mokosh Encryption & Compression Demo ===\n");
+    println!("=== Kudel Encryption & Compression Demo ===\n");
 
     let game_state = GameState::new();
     println!("Game State:");

@@ -1,4 +1,4 @@
-//! # Mokosh
+//! # Kudel
 //!
 //! A networking library for Godot game engine with support for:
 //! - Custom protocol with versioning and schema validation
@@ -8,19 +8,19 @@
 //!
 //! ## Components
 //!
-//! - `mokosh-protocol`: Core protocol definitions and envelope format
-//! - `mokosh-server`: Server-side event loop and connection handling
-//! - `mokosh-client`: Client-side event loop and connection management
+//! - `kudel-protocol`: Core protocol definitions and envelope format
+//! - `kudel-server`: Server-side event loop and connection handling
+//! - `kudel-client`: Client-side event loop and connection management
 //!
 //! ## Example
 //!
 //! See the `examples/` directory for usage examples.
 
-pub use mokosh_client as client;
-pub use mokosh_protocol as protocol;
+pub use kudel_client as client;
+pub use kudel_protocol as protocol;
 
-#[cfg(feature = "mokosh-server")]
-pub use mokosh_server as server;
+#[cfg(feature = "kudel-server")]
+pub use kudel_server as server;
 
-#[cfg(feature = "mokosh-simulation")]
-pub use mokosh_simulation as simulation;
+#[cfg(feature = "kudel-simulation")]
+pub use kudel_simulation as simulation;

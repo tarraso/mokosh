@@ -2,9 +2,9 @@
 //!
 //! Tests type-safe message sending/receiving and schema validation.
 
-use mokosh_client::Client;
-use mokosh_protocol::{calculate_global_schema_hash, GameMessage, MessageRegistry};
-use mokosh_protocol_derive::GameMessage;
+use kudel_client::Client;
+use kudel_protocol::{calculate_global_schema_hash, GameMessage, MessageRegistry};
+use kudel_protocol_derive::GameMessage;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 

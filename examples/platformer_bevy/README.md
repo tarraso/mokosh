@@ -1,6 +1,6 @@
 # Bevy 2D Platformer Example
 
-Multiplayer 2D platformer built with **Bevy** game engine and **Mokosh** networking library.
+Multiplayer 2D platformer built with **Bevy** game engine and **Kudel** networking library.
 
 ## Features
 
@@ -26,9 +26,9 @@ Multiplayer 2D platformer built with **Bevy** game engine and **Mokosh** network
 - **WebSocket Server** on port 8080
 - **Physics Simulation** at 60 FPS
 - **Event-based API** (connect/disconnect/messages)
-- **Shared Simulation** (reuses `mokosh-examples-shared` crate)
+- **Shared Simulation** (reuses `kudel-examples-shared` crate)
 
-### Simulation (`mokosh-examples-shared::platformer`)
+### Simulation (`kudel-examples-shared::platformer`)
 - **PlatformerSimulation**: Shared physics logic (WASM-compatible)
 - **Messages**:
   - `PlayerInput` (route_id=100): Client → Server
@@ -150,9 +150,9 @@ demonstration PSK in [examples-shared](../../crates/examples-shared/src/lib.rs).
 ## Dependencies
 
 - `bevy = "0.18"` - Game engine
-- `mokosh-client` - Networking client
-- `mokosh-server` - Networking server
-- `mokosh-simulation` - Shared simulation trait
+- `kudel-client` - Networking client
+- `kudel-server` - Networking server
+- `kudel-simulation` - Shared simulation trait
 - `tokio` - Async runtime
 - `serde_json` - JSON serialization
 

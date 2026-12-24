@@ -1,5 +1,5 @@
 [package]
-name = "mokosh-bindings"
+name = "kudel-bindings"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,8 +12,8 @@ crate-type = ["cdylib"]
 godot = { git = "https://github.com/godot-rust/gdext", branch = "master", features = ["api-4-6"] }
 serde_json = { workspace = true }
 bytes = { workspace = true }
-mokosh-protocol = { path = "../protocol" }
-mokosh-client = { path = "../client" }
+kudel-protocol = { path = "../protocol" }
+kudel-client = { path = "../client" }
 tokio = { workspace = true }
 
 [dev-dependencies]

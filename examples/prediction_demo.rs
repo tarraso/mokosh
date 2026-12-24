@@ -22,9 +22,9 @@
 //! cargo run --example prediction_demo
 //! ```
 
-use mokosh_protocol::SessionId;
-use mokosh_protocol_derive::GameMessage;
-use mokosh_simulation::{
+use kudel_protocol::SessionId;
+use kudel_protocol_derive::GameMessage;
+use kudel_simulation::{
     client_predictor::ClientPredictor, server_simulation::ServerSimulation, Simulation,
 };
 use serde::{Deserialize, Serialize};
