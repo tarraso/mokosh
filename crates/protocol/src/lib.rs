@@ -50,6 +50,8 @@ pub mod error;
 pub mod link;
 pub mod message_registry;
 pub mod messages;
+#[cfg(all(feature = "quic", not(feature = "wasm")))]
+pub mod quic;
 pub mod reliability;
 pub mod state;
 pub mod transport;
@@ -121,7 +123,7 @@ pub struct SessionEnvelope {
     pub envelope: Envelope,
 
     /// Trusted in-process transport metadata, never decoded from wire flags.
-    pub protected_udp: bool,
+    pub protected: bool,
 }
 
 impl SessionEnvelope {
@@ -130,7 +132,7 @@ impl SessionEnvelope {
         Self {
             session_id,
             envelope,
-            protected_udp: false,
+            protected: false,
         }
     }
 }

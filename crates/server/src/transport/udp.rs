@@ -25,6 +25,9 @@
 //!   either direction. The server's keepalive/timeout logic emits an outbound
 //!   DISCONNECT so dead peers are also reaped from these transport maps.
 
+use super::admission::SessionAdmissionLimiter;
+#[cfg(test)]
+use super::admission::{source_network, TokenBucket};
 use bytes::Bytes;
 use mokosh_protocol::messages::routes;
 use mokosh_protocol::{
@@ -41,9 +44,6 @@ use tokio::sync::mpsc;
 
 /// Maximum size of a single inbound UDP datagram (64 KiB).
 const MAX_DATAGRAM_SIZE: usize = 65_535;
-
-/// How often the bounded source table is scanned for idle buckets.
-const SOURCE_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Maximum response/input byte ratio before a UDP address is validated.
 const MAX_UNVALIDATED_AMPLIFICATION: usize = 3;
@@ -67,131 +67,6 @@ impl Default for UdpAddressValidationConfig {
     fn default() -> Self {
         Self {
             cookie_lifetime: Duration::from_secs(10),
-        }
-    }
-}
-
-/// Per-source admission limit for new UDP sessions.
-///
-/// The limiter is enabled by default by [`UdpServer::new`]. Each valid
-/// address-response from an endpoint without an existing session consumes one
-/// token. Unvalidated HELLOs and existing sessions do not consume tokens.
-#[derive(Debug, Clone)]
-pub struct UdpSessionRateLimitConfig {
-    /// Steady-state number of new sessions allowed per second per source.
-    pub max_new_sessions_per_second: u32,
-
-    /// Maximum accumulated tokens and initial allowance for a new source.
-    pub burst: u32,
-
-    /// Maximum number of source buckets retained at once.
-    pub max_tracked_sources: usize,
-
-    /// Remove a source bucket after this long without a new-session attempt.
-    pub source_idle_timeout: Duration,
-}
-
-impl Default for UdpSessionRateLimitConfig {
-    fn default() -> Self {
-        Self {
-            max_new_sessions_per_second: 10,
-            burst: 20,
-            max_tracked_sources: 65_536,
-            source_idle_timeout: Duration::from_secs(10 * 60),
-        }
-    }
-}
-
-#[derive(Debug)]
-struct TokenBucket {
-    tokens: f64,
-    last_refill: Instant,
-    last_seen: Instant,
-}
-
-impl TokenBucket {
-    fn new(burst: u32, now: Instant) -> Self {
-        Self {
-            tokens: burst as f64,
-            last_refill: now,
-            last_seen: now,
-        }
-    }
-
-    fn try_take(&mut self, config: &UdpSessionRateLimitConfig, now: Instant) -> bool {
-        let elapsed = now.saturating_duration_since(self.last_refill);
-        self.tokens = (self.tokens
-            + elapsed.as_secs_f64() * config.max_new_sessions_per_second as f64)
-            .min(config.burst as f64);
-        self.last_refill = now;
-        self.last_seen = now;
-
-        if self.tokens < 1.0 {
-            return false;
-        }
-
-        self.tokens -= 1.0;
-        true
-    }
-}
-
-#[derive(Debug)]
-struct SessionAdmissionLimiter {
-    config: UdpSessionRateLimitConfig,
-    buckets: HashMap<IpAddr, TokenBucket>,
-    next_cleanup: Instant,
-}
-
-impl SessionAdmissionLimiter {
-    fn new(config: UdpSessionRateLimitConfig, now: Instant) -> Self {
-        Self {
-            config,
-            buckets: HashMap::new(),
-            next_cleanup: now + SOURCE_CLEANUP_INTERVAL,
-        }
-    }
-
-    fn try_acquire(&mut self, ip: IpAddr, now: Instant) -> bool {
-        self.cleanup_if_due(now);
-        let source = source_network(ip);
-
-        if let Some(bucket) = self.buckets.get_mut(&source) {
-            return bucket.try_take(&self.config, now);
-        }
-
-        if self.buckets.len() >= self.config.max_tracked_sources {
-            return false;
-        }
-
-        let mut bucket = TokenBucket::new(self.config.burst, now);
-        let accepted = bucket.try_take(&self.config, now);
-        self.buckets.insert(source, bucket);
-        accepted
-    }
-
-    fn cleanup_if_due(&mut self, now: Instant) {
-        if now < self.next_cleanup {
-            return;
-        }
-
-        let idle_timeout = self.config.source_idle_timeout;
-        self.buckets
-            .retain(|_, bucket| now.saturating_duration_since(bucket.last_seen) < idle_timeout);
-        self.next_cleanup = now + SOURCE_CLEANUP_INTERVAL;
-    }
-}
-
-fn source_network(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V4(ipv4) => IpAddr::V4(ipv4),
-        IpAddr::V6(ipv6) => {
-            if let Some(ipv4) = ipv6.to_ipv4_mapped() {
-                return IpAddr::V4(ipv4);
-            }
-
-            let mut octets = ipv6.octets();
-            octets[8..].fill(0);
-            IpAddr::V6(octets.into())
         }
     }
 }
@@ -329,6 +204,9 @@ fn normalized_endpoint(addr: SocketAddr) -> SocketAddr {
         other => other,
     }
 }
+
+/// Per-source admission limit for new UDP sessions.
+pub type UdpSessionRateLimitConfig = super::admission::SessionRateLimitConfig;
 
 /// UDP server that accepts datagrams and bridges them to envelope channels.
 ///
@@ -730,7 +608,7 @@ impl UdpServer {
 
                             let is_disconnect = envelope.route_id == routes::DISCONNECT;
 
-                            if let Err(e) = incoming_tx.send(SessionEnvelope { session_id, envelope, protected_udp: bootstrap.is_some() && !from_bootstrap }).await {
+                            if let Err(e) = incoming_tx.send(SessionEnvelope { session_id, envelope, protected: bootstrap.is_some() && !from_bootstrap }).await {
                                 tracing::error!(error = %e, "Failed to send envelope to event loop");
                                 break;
                             }

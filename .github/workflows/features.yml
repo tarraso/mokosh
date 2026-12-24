@@ -28,6 +28,10 @@ jobs:
             features: "native"
             name: "protocol: native (includes compression)"
 
+          - crate: mokosh-protocol
+            features: "quic"
+            name: "protocol: quic"
+
           # mokosh-client feature combinations
           - crate: mokosh-client
             features: ""
@@ -40,10 +44,17 @@ jobs:
             name: "client: wasm"
             target: "wasm32-unknown-unknown"
 
-          # mokosh-server (no features, always native)
+          - crate: mokosh-client
+            features: "quic"
+            name: "client: quic"
+
+          # mokosh-server (always native)
           - crate: mokosh-server
             features: ""
             name: "server: default"
+          - crate: mokosh-server
+            features: "quic"
+            name: "server: quic"
 
           # Root crate (mokosh) combinations
           - crate: mokosh
@@ -53,6 +64,9 @@ jobs:
           - crate: mokosh
             features: "native"
             name: "root: native"
+          - crate: mokosh
+            features: "quic"
+            name: "root: quic"
           - crate: mokosh
             features: "wasm"
             name: "root: wasm"
@@ -156,6 +170,8 @@ jobs:
             features: ""
           - crate: mokosh
             features: "native"
+          - crate: mokosh
+            features: "quic"
 
     steps:
       - uses: actions/checkout@v4

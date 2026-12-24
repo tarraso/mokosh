@@ -98,8 +98,8 @@ impl PeerSet for SinglePeer {
 
 #[async_trait]
 impl<T: Transport> Transport for ReliableLink<T> {
-    fn protected_udp(&self) -> bool {
-        self.inner.protected_udp()
+    fn protected(&self) -> bool {
+        self.inner.protected()
     }
     type Error = T::Error;
 

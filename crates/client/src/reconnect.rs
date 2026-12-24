@@ -453,7 +453,7 @@ impl<F> ReconnectingClient<F> {
         let (resume_tx, mut resume_rx) = mpsc::channel(CAPACITY);
         client.resume_tx = Some(resume_tx);
         if self.config.guest_resume
-            && (!transport.protected_udp() || client.config.reliability.is_none())
+            && (!transport.protected() || client.config.reliability.is_none())
         {
             return Attempt::Failed {
                 failure: ReconnectFailure::ResumeRejected(ResumeError::Unsupported),
@@ -497,10 +497,7 @@ impl<F> ReconnectingClient<F> {
                     let failure = match result {
                         Ok(()) => ReconnectFailure::IncomingClosed,
                         Err(error) => {
-                            let retryable = !matches!(
-                                (&error as &dyn std::error::Error).downcast_ref::<UdpClientError>(),
-                                Some(UdpClientError::EncryptionRequired)
-                            );
+                            let retryable = is_retryable(&error);
                             ReconnectFailure::Transport { message: error.to_string(), retryable }
                         }
                     };
@@ -625,6 +622,18 @@ impl<F> ReconnectingClient<F> {
     fn stable(&self, connected_at: Option<Instant>) -> bool {
         connected_at.is_some_and(|at| at.elapsed() >= self.config.stable_after)
     }
+}
+
+/// Whether a transport error may go away without changing the configuration.
+fn is_retryable(error: &(dyn std::error::Error + 'static)) -> bool {
+    #[cfg(feature = "quic")]
+    if let Some(error) = error.downcast_ref::<crate::transport::quic::QuicClientError>() {
+        return error.is_retryable();
+    }
+    !matches!(
+        error.downcast_ref::<UdpClientError>(),
+        Some(UdpClientError::EncryptionRequired)
+    )
 }
 
 struct RunGuard(Arc<Shared>);

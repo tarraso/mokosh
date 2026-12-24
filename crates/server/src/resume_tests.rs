@@ -35,7 +35,7 @@ fn packet<T: serde::Serialize>(
 ) -> SessionEnvelope {
     SessionEnvelope {
         session_id: session,
-        protected_udp: protected,
+        protected,
         envelope: Envelope::new_simple(
             CURRENT_PROTOCOL_VERSION,
             1,

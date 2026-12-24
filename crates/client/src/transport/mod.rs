@@ -6,6 +6,9 @@ pub mod websocket;
 #[cfg(feature = "native")]
 pub mod udp;
 
+#[cfg(all(feature = "quic", not(feature = "wasm")))]
+pub mod quic;
+
 /// Reliability decorator (`ReliableLink<T>`) — native-only; browsers can't open UDP.
 #[cfg(feature = "native")]
 pub mod reliable;

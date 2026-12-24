@@ -137,13 +137,13 @@ impl PeerSet for SessionPeers {
     type Key = (SessionId, bool);
 
     fn split(msg: SessionEnvelope) -> ((SessionId, bool), Envelope) {
-        ((msg.session_id, msg.protected_udp), msg.envelope)
+        ((msg.session_id, msg.protected), msg.envelope)
     }
     fn join(key: (SessionId, bool), env: Envelope) -> SessionEnvelope {
         SessionEnvelope {
             session_id: key.0,
             envelope: env,
-            protected_udp: key.1,
+            protected: key.1,
         }
     }
     fn pipe_mut(&mut self, key: (SessionId, bool)) -> &mut ReliablePipe {

@@ -252,7 +252,7 @@ fn input_system(
 fn network_receive_system(
     net: Res<NetworkClient>,
     mut game_entities: ResMut<GameEntities>,
-    mut local_session: ResMut<LocalSessionId>,
+    local_session: Res<LocalSessionId>,
     mut commands: Commands,
     mut player_query: Query<(&PlayerEntity, &mut Transform)>,
     mut box_query: Query<(&BoxEntity, &mut Transform), Without<PlayerEntity>>,
@@ -274,8 +274,7 @@ fn network_receive_system(
                             }
                         } else {
                             // Spawn new player
-                            // First player to spawn is local player
-                            let is_local = game_entities.players.is_empty();
+                            let is_local = player_state.id == local_session.0;
                             let color = if is_local {
                                 Color::srgb(0.2, 0.6, 1.0) // Blue for local player
                             } else {
@@ -298,8 +297,6 @@ fn network_receive_system(
 
                             if is_local {
                                 entity_cmd.insert(LocalPlayerMarker);
-                                // Update LocalSessionId with actual session from server
-                                local_session.0 = player_state.id.clone();
                             }
 
                             let entity = entity_cmd.id();
