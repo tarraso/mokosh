@@ -17,8 +17,11 @@
 
 use crate::error::{ProtocolError, Result};
 
-/// Current protocol version (v2.0)
-pub const CURRENT_PROTOCOL_VERSION: u16 = 0x0200;
+/// Current protocol version (v2.1)
+///
+/// - v2.1 adds `ErrorReason::Refused` and `DisconnectReason::Replaced`. The server
+///   sends older clients reasons they know.
+pub const CURRENT_PROTOCOL_VERSION: u16 = 0x0201;
 
 /// Minimum supported protocol version (v2.0)
 pub const MIN_PROTOCOL_VERSION: u16 = 0x0200;
@@ -203,9 +206,9 @@ mod tests {
 
     #[test]
     fn test_constants() {
-        assert_eq!(CURRENT_PROTOCOL_VERSION, 0x0200);
+        assert_eq!(CURRENT_PROTOCOL_VERSION, 0x0201);
         assert_eq!(MIN_PROTOCOL_VERSION, 0x0200);
         assert_eq!(major_version(CURRENT_PROTOCOL_VERSION), 2);
-        assert_eq!(minor_version(CURRENT_PROTOCOL_VERSION), 0);
+        assert_eq!(minor_version(CURRENT_PROTOCOL_VERSION), 1);
     }
 }

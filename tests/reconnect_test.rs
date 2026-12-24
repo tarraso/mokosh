@@ -94,7 +94,6 @@ async fn server_mode(
         json,
         ServerConfig {
             guest_resume: resume.then(Default::default),
-            reliability: Some(reliability()),
             connection_timeout: Duration::from_millis(600),
             keepalive_interval: Duration::from_millis(100),
             ..Default::default()

@@ -32,9 +32,9 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use kudel_protocol::messages::routes;
 use kudel_protocol::{
-    BootstrapRecords, Envelope, EnvelopeFlags, PeerIdentity, RecordKey, Role, SessionEnvelope,
-    SessionId, SessionRecords, TransportCommand, TransportEvent, UdpAddressChallenge,
-    UdpAddressResponse, EPOCH_BOOTSTRAP, EPOCH_SESSION, SESSION_RANDOM_SIZE,
+    BootstrapRecords, Envelope, EnvelopeFlags, PeerIdentity, RecordKey, ReliabilitySupport, Role,
+    SessionEnvelope, SessionId, SessionRecords, TransportCommand, TransportEvent,
+    UdpAddressChallenge, UdpAddressResponse, EPOCH_BOOTSTRAP, EPOCH_SESSION, SESSION_RANDOM_SIZE,
     UDP_ADDRESS_COOKIE_SIZE,
 };
 use std::collections::HashMap;
@@ -623,6 +623,7 @@ impl ServerTransport for UdpServer {
                                 let opened = TransportEvent::Opened {
                                     session_id,
                                     identity: PeerIdentity::Anonymous,
+                                    reliability: ReliabilitySupport::Off,
                                 };
                                 if incoming_tx.send(opened).await.is_err() {
                                     server_gone = true;

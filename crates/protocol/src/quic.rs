@@ -10,7 +10,7 @@
 //! | `Reliable` | one unidirectional stream per message |
 //! | `Unreliable`, `UnreliableSequenced` | datagram, or a short-lived unidirectional stream when too large |
 //!
-//! Both event loops must still run with `reliability: Some(..)`: messages may
+//! Clients must still run with `reliability: Some(..)`: messages may
 //! arrive out of order, which the legacy replay window treats as an attack. The
 //! transport checks this on HELLO and fails with [`QuicError::ReliabilityRequired`].
 //!
@@ -70,7 +70,7 @@ pub enum QuicError {
     Identity(String),
     #[error("invalid QUIC configuration: {0}")]
     Config(String),
-    #[error("QUIC requires `reliability: Some(..)` in both the client and server config")]
+    #[error("QUIC requires `reliability: Some(..)` in the client config")]
     ReliabilityRequired,
     #[error("peer did not send HELLO in time")]
     HelloTimeout,

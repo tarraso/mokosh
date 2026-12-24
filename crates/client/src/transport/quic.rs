@@ -19,7 +19,7 @@ const HANDOFF_GRACE: Duration = Duration::from_millis(100);
 /// QUIC client that connects to a server identified by its certificate fingerprint.
 ///
 /// Do not wrap it in `ReliableLink`: QUIC provides every delivery mode itself.
-/// Set `reliability: Some(..)` in `ClientConfig` (and in the server's config).
+/// Set `reliability: Some(..)` in `ClientConfig`.
 pub struct QuicClient {
     addr: String,
     fingerprint: CertificateFingerprint,

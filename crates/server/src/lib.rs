@@ -20,10 +20,10 @@ use kudel_protocol::{
         HelloError, HelloOk, MessageDropped, Ping, Pong, GAME_MESSAGES_START,
     },
     negotiate_version,
-    reliability::{ReliabilityConfig, ReliabilityMode},
+    reliability::ReliabilityMode,
     CodecType, ConnectionState, Envelope, EnvelopeFlags, MessageRegistry, PeerIdentity,
-    SessionEnvelope, SessionId, TransportCommand, TransportEvent, CURRENT_PROTOCOL_VERSION,
-    MIN_PROTOCOL_VERSION,
+    ReliabilitySupport, SessionEnvelope, SessionId, TransportCommand, TransportEvent,
+    CURRENT_PROTOCOL_VERSION, MIN_PROTOCOL_VERSION,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -93,6 +93,16 @@ struct SessionState {
     /// Last measured round-trip time (RTT) for this client
     last_rtt: Option<Duration>,
 
+    /// What the transport offers; the client's HELLO settles
+    /// [`ClientChoice`](ReliabilitySupport::ClientChoice)
+    reliability: ReliabilitySupport,
+
+    /// Newest protocol version the client knows
+    client_version: u16,
+
+    /// Authentication in progress
+    auth: Option<AuthTask>,
+
     /// Codec to use for game messages (set by client during HELLO)
     game_codec: CodecType,
 
@@ -116,10 +126,13 @@ struct SessionState {
 
 impl SessionState {
     /// Creates a new session state for a newly connected client
-    fn new(identity: PeerIdentity, game_codec: CodecType, rate_limit_burst: u32) -> Self {
+    fn new(peer: PendingPeer, game_codec: CodecType, rate_limit_burst: u32) -> Self {
         let now = Instant::now();
         Self {
-            identity,
+            identity: peer.identity,
+            reliability: peer.reliability,
+            client_version: MIN_PROTOCOL_VERSION,
+            auth: None,
             protected: false,
             guest_resume: false,
             ordinal: 0,
@@ -137,17 +150,34 @@ impl SessionState {
     }
 }
 
+/// TTL of messages sent without an explicit one.
+const DEFAULT_TTL: Duration = Duration::from_secs(10);
+
 /// Bound on [`Server::backlog`].
 const MAX_BACKLOG: usize = 4096;
 
 /// A connection that has not sent HELLO yet. It does not take a player slot.
 struct PendingPeer {
     identity: PeerIdentity,
+    reliability: ReliabilitySupport,
     opened_at: Instant,
 }
 
 /// Decides whether a player may join. `Err` carries the text shown to the player.
 type Admission = Box<dyn FnMut(&PeerIdentity) -> Result<(), String> + Send>;
+
+/// A running [`AuthProvider`] call. It ends together with its session.
+#[derive(Debug)]
+struct AuthTask {
+    task: tokio::task::AbortHandle,
+    started: Instant,
+}
+
+impl Drop for AuthTask {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
 
 /// Outcome of an [`AuthProvider`] call.
 type AuthOutcome = (SessionId, kudel_protocol::Result<AuthResult>);
@@ -188,13 +218,9 @@ pub struct ServerConfig {
     /// Burst capacity for rate limiting (max accumulated tokens)
     pub rate_limit_burst: u32,
 
-    /// Reliability layer configuration. `None` (default) disables it entirely
-    /// — used with reliable transports (WebSocket). Set to `Some` when running
-    /// over an unreliable transport (UDP) to enable ACK + retransmission.
-    pub reliability: Option<ReliabilityConfig>,
-
-    /// How often the retransmission/ACK timer fires when reliability is enabled.
-    pub retransmit_tick: Duration,
+    /// How long an [`AuthProvider`] may take. After that the player is rejected,
+    /// so a provider that hangs cannot keep a slot.
+    pub auth_timeout: Duration,
 }
 
 impl Default for ServerConfig {
@@ -210,8 +236,7 @@ impl Default for ServerConfig {
             message_ttl: Duration::from_secs(60), // Reject messages older than 60s
             max_messages_per_second: 100, // 100 msg/s steady state
             rate_limit_burst: 150, // Allow bursts up to 150 tokens
-            reliability: None,    // Disabled by default (zero-cost)
-            retransmit_tick: Duration::from_millis(25),
+            auth_timeout: Duration::from_secs(10),
         }
     }
 }
@@ -415,7 +440,8 @@ where
     }
 
     /// Sets the game's own check of who may join, for example only friends or only
-    /// members of a lobby. It runs when a player says HELLO, for every transport.
+    /// members of a lobby. It runs for every transport, when a compatible client
+    /// says HELLO and there is room for the player.
     /// The text in `Err` is shown to the player.
     ///
     /// ```
@@ -441,6 +467,20 @@ where
         self.sessions.get(&session_id).map(|s| &s.identity)
     }
 
+    /// Newest protocol version the client knows; the oldest one until it said HELLO.
+    fn client_version(&self, session_id: SessionId) -> u16 {
+        self.sessions
+            .get(&session_id)
+            .map_or(MIN_PROTOCOL_VERSION, |s| s.client_version)
+    }
+
+    /// Whether the connection has the library's delivery modes.
+    fn has_reliability(&self, session_id: SessionId) -> bool {
+        self.sessions
+            .get(&session_id)
+            .is_some_and(|s| s.reliability == ReliabilitySupport::On)
+    }
+
     /// Other sessions of the same verified player.
     fn same_player(&self, session_id: SessionId, identity: &PeerIdentity) -> Vec<SessionId> {
         if !identity.is_verified() {
@@ -462,6 +502,7 @@ where
         message: String,
         final_exit: bool,
     ) {
+        let reason = reason.for_client(self.client_version(session_id));
         let disconnect = Disconnect { reason, message };
         if let Err(error) = self.send_control_message(session_id, routes::DISCONNECT, &disconnect) {
             tracing::error!(session = %session_id, %error, "Failed to encode DISCONNECT");
@@ -582,7 +623,7 @@ where
         if !state.guest_resume
             || !state.protected
             || !state.state.is_connected()
-            || self.config.reliability.is_none()
+            || state.reliability != ReliabilitySupport::On
         {
             return self.send_reliable_control_message(
                 session,
@@ -844,6 +885,7 @@ where
             TransportEvent::Opened {
                 session_id,
                 identity,
+                reliability,
             } => {
                 let limit = self
                     .config
@@ -862,6 +904,7 @@ where
                     session_id,
                     PendingPeer {
                         identity,
+                        reliability,
                         opened_at: Instant::now(),
                     },
                 );
@@ -976,6 +1019,26 @@ where
             }
         }
 
+        // Covers a provider that panicked, too: it never answers.
+        let late: Vec<SessionId> =
+            self.sessions
+                .iter()
+                .filter(|(_, state)| {
+                    state.auth.as_ref().is_some_and(|auth| {
+                        now.duration_since(auth.started) > self.config.auth_timeout
+                    })
+                })
+                .map(|(id, _)| *id)
+                .collect();
+        for session_id in late {
+            let result = Ok(AuthResult::Failure {
+                error_message: "The authentication service does not answer".to_string(),
+            });
+            if let Err(error) = self.finish_auth(session_id, result) {
+                self.handle_session_error(session_id, error);
+            }
+        }
+
         // Send PINGs to sessions that need it
         for session_id in sessions_to_ping {
             if let Err(e) = self.send_ping(session_id) {
@@ -1044,18 +1107,6 @@ where
                 tracing::debug!(session = %session_id, "Ignoring HELLO without a connection");
                 return Ok(());
             };
-            if let Some(Err(message)) = self.admission.as_mut().map(|check| check(&peer.identity)) {
-                tracing::info!(session = %session_id, %message, "The game refused a player");
-                return self.reject_hello(
-                    session_id,
-                    &HelloError {
-                        reason: ErrorReason::Refused,
-                        message,
-                        expected_schema_hash: 0,
-                    },
-                );
-            }
-
             // The player's own older sessions are about to make room.
             let replaced = self.same_player(session_id, &peer.identity);
             let others = self.sessions.keys().filter(|id| !replaced.contains(id));
@@ -1074,11 +1125,7 @@ where
             tracing::info!(session = %session_id, "New client session created");
             self.sessions.insert(
                 session_id,
-                SessionState::new(
-                    peer.identity,
-                    self.default_game_codec,
-                    self.config.rate_limit_burst,
-                ),
+                SessionState::new(peer, self.default_game_codec, self.config.rate_limit_burst),
             );
         }
 
@@ -1191,7 +1238,7 @@ where
     ///
     /// Over a reliable link (`ReliableServerLink`), dedup/ordering happened below
     /// the loop and delivered messages are already in-order; the replay window is
-    /// bypassed there (`config.reliability.is_some()`). Over an unreliable/legacy
+    /// bypassed there (`ReliabilitySupport::On`). Over an unreliable/legacy
     /// transport this applies wall-clock TTL + the replay-tolerance window.
     fn handle_game_message(
         &mut self,
@@ -1206,9 +1253,9 @@ where
         {
             return Ok(());
         }
-        // With a reliability link present, the link already deduped/ordered — skip
+        // With reliability, the layer below already deduped/ordered — skip
         // the security replay window (its retransmits are legitimate duplicates).
-        if self.config.reliability.is_some() {
+        if self.has_reliability(session_id) {
             return self.accept_game_message(session_id, envelope);
         }
 
@@ -1410,6 +1457,18 @@ where
             "HELLO received from client"
         );
 
+        // Settle what the answers depend on, rejections included.
+        let state = self.sessions.get_mut(&session_id).unwrap();
+        state.client_version = hello.protocol_version;
+        let expected = match state.reliability {
+            ReliabilitySupport::Off => false,
+            ReliabilitySupport::On => true,
+            ReliabilitySupport::ClientChoice => hello.reliability,
+        };
+        if expected && hello.reliability {
+            state.reliability = ReliabilitySupport::On;
+        }
+
         if hello.guest_resume
             && (!self
                 .config
@@ -1423,6 +1482,12 @@ where
                 routes::RESUME_ERROR,
                 &ResumeError::Unsupported,
             )?;
+            self.close_session(
+                session_id,
+                DisconnectReason::ProtocolError,
+                "This server does not keep players for resuming".to_string(),
+                true,
+            );
             return Ok(());
         }
         let replaced = self.same_player(session_id, &self.sessions[&session_id].identity);
@@ -1439,20 +1504,19 @@ where
         }
         self.sessions.get_mut(&session_id).unwrap().guest_resume = hello.guest_resume;
 
-        // Both ends must agree on the reliability layer — reject on mismatch.
-        let server_reliability = self.config.reliability.is_some();
-        if hello.reliability != server_reliability {
+        // The client must match its transport's reliability — reject on mismatch.
+        if hello.reliability != expected {
             tracing::error!(
                 session = %session_id,
                 client = hello.reliability,
-                server = server_reliability,
+                transport = expected,
                 "Reliability mismatch"
             );
             let hello_error = HelloError {
                 reason: ErrorReason::ReliabilityMismatch,
                 message: format!(
-                    "Reliability mismatch: client={}, server={}",
-                    hello.reliability, server_reliability
+                    "Reliability mismatch: client={}, transport={}",
+                    hello.reliability, expected
                 ),
                 expected_schema_hash: 0,
             };
@@ -1519,6 +1583,19 @@ where
                     "Schema validation passed (or skipped)"
                 );
 
+                let state = &self.sessions[&session_id];
+                if let Some(Err(message)) =
+                    self.admission.as_mut().map(|check| check(&state.identity))
+                {
+                    tracing::info!(session = %session_id, %message, "The game refused a player");
+                    let hello_error = HelloError {
+                        reason: ErrorReason::Refused,
+                        message,
+                        expected_schema_hash: 0,
+                    };
+                    return self.reject_hello(session_id, &hello_error);
+                }
+
                 // The same player connected again: the newer connection wins. A guest
                 // that asks to resume can still claim the state of the older one.
                 for old in replaced {
@@ -1542,7 +1619,7 @@ where
                     session_id: session_id.to_string(),
                     auth_required: self.config.auth_required,
                     available_auth_methods,
-                    reliability: server_reliability,
+                    reliability: expected,
                 };
 
                 self.send_reliable_control_message(session_id, routes::HELLO_OK, &hello_ok)?;
@@ -1588,7 +1665,11 @@ where
         session_id: SessionId,
         error: &HelloError,
     ) -> Result<(), ServerError> {
-        self.send_control_message(session_id, routes::HELLO_ERROR, error)?;
+        let known = HelloError {
+            reason: error.reason.for_client(self.client_version(session_id)),
+            ..error.clone()
+        };
+        self.send_control_message(session_id, routes::HELLO_ERROR, &known)?;
         let reason = match error.reason {
             ErrorReason::ServerFull => DisconnectReason::Overloaded,
             _ => DisconnectReason::ProtocolError,
@@ -1645,13 +1726,17 @@ where
             .map_err(|e| ServerError::InvalidStateTransition(e.to_string()))?;
 
         let results = self.auth_tx.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let AuthRequest {
                 method,
                 credentials,
             } = auth_request;
             let result = auth_provider.authenticate(&method, &credentials).await;
             let _ = results.send((session_id, result));
+        });
+        session_state.auth = Some(AuthTask {
+            task: task.abort_handle(),
+            started: Instant::now(),
         });
         Ok(())
     }
@@ -1662,10 +1747,15 @@ where
         session_id: SessionId,
         result: kudel_protocol::Result<AuthResult>,
     ) -> Result<(), ServerError> {
-        // The client may have left in the meantime.
-        if !self.sessions.contains_key(&session_id) {
+        // The client may have left in the meantime, or the answer came too late.
+        let Some(auth) = self
+            .sessions
+            .get_mut(&session_id)
+            .and_then(|state| state.auth.take())
+        else {
             return Ok(());
-        }
+        };
+        drop(auth);
         match result {
             Ok(auth_result) => {
                 match auth_result {
@@ -1905,19 +1995,19 @@ where
     ) -> Result<(), ServerError> {
         // Default to ordered reliable delivery when reliability is enabled;
         // otherwise keep the legacy bare-RELIABLE flag behavior.
-        let mode = if self.config.reliability.is_some() {
+        let mode = if self.has_reliability(session_id) {
             ReliabilityMode::ReliableOrdered
         } else {
             ReliabilityMode::Reliable
         };
-        let ttl = self.default_reliable_ttl();
+        let ttl = DEFAULT_TTL;
         self.send_message_with(session_id, message, mode, ttl).await
     }
 
     /// Sends a game message with an explicit reliability mode and TTL.
     ///
     /// The mode is encoded into the envelope flags. For reliable modes, when the
-    /// server has reliability enabled, the message is tracked for retransmission
+    /// connection has reliability, the message is tracked for retransmission
     /// until acknowledged or until `ttl` elapses (then [`GameEvent::MessageDropped`]).
     pub async fn send_message_with<T: kudel_protocol::GameMessage>(
         &mut self,
@@ -2008,7 +2098,7 @@ where
         session_id: SessionId,
         message: T,
     ) -> Result<(), ServerError> {
-        let ttl = self.default_reliable_ttl();
+        let ttl = DEFAULT_TTL;
         self.send_message_with(session_id, message, ReliabilityMode::ReliableOrdered, ttl)
             .await
     }
@@ -2019,7 +2109,7 @@ where
         session_id: SessionId,
         message: T,
     ) -> Result<(), ServerError> {
-        let ttl = self.default_reliable_ttl();
+        let ttl = DEFAULT_TTL;
         self.send_message_with(session_id, message, ReliabilityMode::Unreliable, ttl)
             .await
     }
@@ -2044,15 +2134,6 @@ where
         Ok(())
     }
 
-    /// Default TTL for reliable sends, from config (fallback 10s).
-    fn default_reliable_ttl(&self) -> Duration {
-        self.config
-            .reliability
-            .as_ref()
-            .map(|c| c.default_ttl)
-            .unwrap_or_else(|| Duration::from_secs(10))
-    }
-
     /// Sends a control message (HELLO_OK / AUTH_RESPONSE). Over a reliable link it
     /// is sent `ReliableOrdered` (the `ReliableServerLink` decorator assigns the
     /// control sequence number, tracks + ACKs it); otherwise a bare `RELIABLE` bit
@@ -2068,7 +2149,7 @@ where
             .encode(message)
             .map_err(|e| ServerError::InvalidMessage(format!("Failed to serialize: {}", e)))?;
 
-        let flags = if self.config.reliability.is_some() {
+        let flags = if self.has_reliability(session_id) {
             ReliabilityMode::ReliableOrdered.to_flags()
         } else {
             EnvelopeFlags::RELIABLE
@@ -2158,8 +2239,6 @@ mod tests {
         let (incoming_tx, incoming_rx) = events(50);
         let (outgoing_tx, outgoing_rx) = commands(50);
         let config = ServerConfig {
-            reliability: Some(ReliabilityConfig::default()),
-            retransmit_tick: Duration::from_millis(10),
             ..Default::default()
         };
         let server = Server::with_full_config(
@@ -2577,6 +2656,185 @@ mod tests {
             .into();
         assert_eq!(routes_sent, [routes::AUTH_RESPONSE, routes::DISCONNECT]);
         assert!(matches!(rx.0.try_recv(), Ok(TransportCommand::Close(id)) if id == slow));
+    }
+
+    /// Never answers. The counter shows how many calls are still running.
+    struct HangingAuth(Arc<()>);
+
+    #[async_trait::async_trait]
+    impl AuthProvider for HangingAuth {
+        async fn authenticate(&self, _: &str, _: &[u8]) -> kudel_protocol::Result<AuthResult> {
+            let _running = self.0.clone();
+            std::future::pending().await
+        }
+        fn supported_methods(&self) -> Vec<String> {
+            vec!["hanging".into()]
+        }
+    }
+
+    /// A server with a player whose authentication hangs.
+    async fn hanging_auth(timeout: Duration) -> (Server, Events, Commands, SessionId, Arc<()>) {
+        let (mut server, tx, rx) = create_test_server();
+        let calls = Arc::new(());
+        server.auth_provider = Some(Arc::new(HangingAuth(calls.clone())));
+        server.config.auth_required = true;
+        server.config.auth_timeout = timeout;
+        let session = SessionId::new_v4();
+        tick_with(&mut server, &tx, create_hello_envelope(session)).await;
+        let mut request = create_hello_envelope(session);
+        request.envelope.route_id = routes::AUTH_REQUEST;
+        let body = AuthRequest {
+            method: "hanging".into(),
+            credentials: vec![],
+        };
+        request.envelope.payload = serde_json::to_vec(&body).unwrap().into();
+        tick_with(&mut server, &tx, request).await;
+        // One for the test, one for the provider, one for the call.
+        while Arc::strong_count(&calls) < 3 {
+            tokio::task::yield_now().await;
+        }
+        (server, tx, rx, session, calls)
+    }
+
+    async fn no_calls_left(calls: &Arc<()>, expected: usize) {
+        let stopped = async {
+            while Arc::strong_count(calls) > expected {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), stopped)
+            .await
+            .expect("the authentication task is still running");
+    }
+
+    #[tokio::test]
+    async fn authentication_ends_with_its_session_and_with_the_server() {
+        let minute = Duration::from_secs(60);
+        let (mut server, tx, _rx, session, calls) = hanging_auth(minute).await;
+        tick_with(&mut server, &tx, create_disconnect_envelope(session)).await;
+        no_calls_left(&calls, 2).await;
+
+        let (server, _tx, _rx, _, calls) = hanging_auth(minute).await;
+        drop(server);
+        no_calls_left(&calls, 1).await;
+    }
+
+    #[tokio::test]
+    async fn hanging_authentication_frees_the_slot_in_time() {
+        let (mut server, _tx, mut rx, session, calls) =
+            hanging_auth(Duration::from_millis(10)).await;
+        while rx.0.try_recv().is_ok() {}
+        let rejected = async {
+            while server.client_count() > 0 {
+                server.tick().await.unwrap();
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), rejected)
+            .await
+            .unwrap();
+        assert_eq!(
+            rx.try_recv().unwrap().envelope.route_id,
+            routes::AUTH_RESPONSE
+        );
+        let disconnect: Disconnect =
+            serde_json::from_slice(&rx.try_recv().unwrap().envelope.payload).unwrap();
+        assert_eq!(disconnect.reason, DisconnectReason::AuthenticationFailed);
+        assert!(matches!(rx.0.try_recv(), Ok(TransportCommand::Close(id)) if id == session));
+        no_calls_left(&calls, 2).await;
+    }
+
+    #[tokio::test]
+    async fn refused_resume_leaves_no_session_behind() {
+        let (mut server, tx, mut rx) = small_server(1);
+        let alice = PeerIdentity::verified("steam", "1");
+        for _ in 0..3 {
+            let session = SessionId::new_v4();
+            let mut message = create_hello_envelope(session);
+            let mut hello: Hello = serde_json::from_slice(&message.envelope.payload).unwrap();
+            hello.guest_resume = true;
+            message.envelope.payload = serde_json::to_vec(&hello).unwrap().into();
+            tx.open(session, alice.clone()).await;
+            tx.0.send(TransportEvent::Message(message)).await.unwrap();
+            assert!(server.turn().await.unwrap().is_none());
+            assert_eq!(server.client_count(), 0);
+            let answer = rx.try_recv().unwrap();
+            assert_eq!(answer.envelope.route_id, routes::RESUME_ERROR);
+            assert_eq!(rx.try_recv().unwrap().envelope.route_id, routes::DISCONNECT);
+            assert!(matches!(rx.0.try_recv(), Ok(TransportCommand::Close(id)) if id == session));
+        }
+    }
+
+    #[tokio::test]
+    async fn each_connection_has_its_own_reliability() {
+        let (mut server, tx, mut rx) = create_test_server();
+        let cases = [
+            (ReliabilitySupport::Off, false, true),
+            (ReliabilitySupport::Off, true, false),
+            (ReliabilitySupport::On, true, true),
+            (ReliabilitySupport::On, false, false),
+            (ReliabilitySupport::ClientChoice, false, true),
+            (ReliabilitySupport::ClientChoice, true, true),
+        ];
+        for (support, client, accepted) in cases {
+            let session_id = SessionId::new_v4();
+            let opened = TransportEvent::Opened {
+                session_id,
+                identity: PeerIdentity::Anonymous,
+                reliability: support,
+            };
+            tx.0.send(opened).await.unwrap();
+            let hello = create_hello_envelope_reliable(session_id, client);
+            tx.0.send(TransportEvent::Message(hello)).await.unwrap();
+            let joined = server.turn().await.unwrap().is_some();
+            assert_eq!(joined, accepted, "{support:?}, client: {client}");
+            let answer = rx.try_recv().unwrap().envelope;
+            if accepted {
+                let hello_ok: HelloOk = serde_json::from_slice(&answer.payload).unwrap();
+                assert_eq!(hello_ok.reliability, client);
+                let ordered = ReliabilityMode::ReliableOrdered.to_flags();
+                assert_eq!(answer.flags == ordered, client);
+            } else {
+                let error: HelloError = serde_json::from_slice(&answer.payload).unwrap();
+                assert_eq!(error.reason, ErrorReason::ReliabilityMismatch);
+            }
+            while rx.0.try_recv().is_ok() {}
+        }
+    }
+
+    #[tokio::test]
+    async fn old_clients_get_reasons_they_can_read() {
+        let old_hello = |session| {
+            let mut message = create_hello_envelope(session);
+            let mut hello: Hello = serde_json::from_slice(&message.envelope.payload).unwrap();
+            (hello.protocol_version, hello.min_protocol_version) = (0x0200, 0x0200);
+            message.envelope.payload = serde_json::to_vec(&hello).unwrap().into();
+            TransportEvent::Message(message)
+        };
+        let (mut server, tx, mut rx) = create_test_server();
+        for _ in 0..2 {
+            let session = SessionId::new_v4();
+            tx.open(session, PeerIdentity::verified("steam", "1")).await;
+            tx.0.send(old_hello(session)).await.unwrap();
+            while server.turn().await.unwrap().is_some() {}
+        }
+        let mut disconnects = Vec::new();
+        while let Ok(message) = rx.try_recv() {
+            if message.envelope.route_id == routes::DISCONNECT {
+                let text: Disconnect = serde_json::from_slice(&message.envelope.payload).unwrap();
+                disconnects.push(text.reason);
+            }
+        }
+        assert_eq!(disconnects, [DisconnectReason::ClientRequested]);
+
+        server.set_admission(|_| Err("Friends only".into()));
+        let session = SessionId::new_v4();
+        tx.open(session, PeerIdentity::Anonymous).await;
+        tx.0.send(old_hello(session)).await.unwrap();
+        server.turn().await.unwrap();
+        let answer = rx.try_recv().unwrap();
+        let error: HelloError = serde_json::from_slice(&answer.envelope.payload).unwrap();
+        assert_eq!(error.reason, ErrorReason::VersionMismatch);
+        assert_eq!(error.message, "Friends only");
     }
 
     #[tokio::test]
@@ -3042,9 +3300,17 @@ mod tests {
         let (mut server, incoming_tx, mut outgoing_rx) = create_reliable_test_server();
         let session_id = SessionId::new_v4();
 
-        // Client claims reliability=false, but the server has it enabled.
+        // Client claims reliability=false, but its transport provides it.
+        let opened = TransportEvent::Opened {
+            session_id,
+            identity: PeerIdentity::Anonymous,
+            reliability: ReliabilitySupport::On,
+        };
+        incoming_tx.0.send(opened).await.unwrap();
+        let hello = create_hello_envelope_reliable(session_id, false);
         incoming_tx
-            .send(create_hello_envelope_reliable(session_id, false))
+            .0
+            .send(TransportEvent::Message(hello))
             .await
             .unwrap();
         server.turn().await.unwrap();

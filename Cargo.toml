@@ -190,6 +190,11 @@ path = "tests/quic_test.rs"
 required-features = ["quic"]
 
 [[test]]
+name = "mux_test"
+path = "tests/mux_test.rs"
+required-features = ["native"]
+
+[[test]]
 name = "udp_reliability_test"
 path = "tests/udp_reliability_test.rs"
 required-features = ["native"]

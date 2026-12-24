@@ -23,7 +23,6 @@ fn server(config: ServerConfig) -> (Server, Commands) {
 fn config() -> ServerConfig {
     ServerConfig {
         guest_resume: Some(Default::default()),
-        reliability: Some(Default::default()),
         max_concurrent_sessions: 1,
         ..Default::default()
     }
@@ -59,6 +58,7 @@ fn open(server: &mut Server, session_id: SessionId) {
     server.handle_transport_event(TransportEvent::Opened {
         session_id,
         identity: PeerIdentity::Anonymous,
+        reliability: ReliabilitySupport::On,
     });
 }
 async fn hello(server: &mut Server, session: SessionId, protected: bool) {
@@ -229,10 +229,7 @@ async fn plaintext_and_disabled_resume_fail_closed_and_pending_is_bounded() {
             .reason,
         ErrorReason::ServerFull
     );
-    let (mut s, mut out) = server(ServerConfig {
-        reliability: Some(Default::default()),
-        ..Default::default()
-    });
+    let (mut s, mut out) = server(ServerConfig::default());
     hello(&mut s, SessionId::new_v4(), true).await;
     assert_eq!(
         response::<ResumeError>(&mut out, routes::RESUME_ERROR).await,

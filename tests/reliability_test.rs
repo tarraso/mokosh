@@ -107,11 +107,7 @@ async fn server_to_client_reliable_ordered_survives_loss() {
         .spawn(t_in_rx, t_out_tx);
 
     // Server with reliability enabled.
-    let server_cfg = ServerConfig {
-        reliability: Some(fast_reliability()),
-        retransmit_tick: Duration::from_millis(10),
-        ..Default::default()
-    };
+    let server_cfg = ServerConfig::default();
     let mut server = Server::with_full_config(
         srv_in_rx,
         srv_out_tx,
@@ -210,6 +206,7 @@ fn opened(session_id: SessionId) -> TransportEvent {
     TransportEvent::Opened {
         session_id,
         identity: Default::default(),
+        reliability: Default::default(),
     }
 }
 
@@ -252,11 +249,7 @@ async fn server_retransmits_then_drops_unacked_message() {
         .with_tick(Duration::from_millis(10))
         .spawn(t_in_rx, t_out_tx);
 
-    let server_cfg = ServerConfig {
-        reliability: Some(rel_cfg),
-        retransmit_tick: Duration::from_millis(10),
-        ..Default::default()
-    };
+    let server_cfg = ServerConfig::default();
     let mut server = Server::with_full_config(
         srv_in_rx,
         srv_out_tx,

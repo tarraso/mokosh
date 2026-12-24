@@ -57,10 +57,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Server with the reliability layer enabled (the client must match — the
     // handshake negotiates it).
-    let config = ServerConfig {
-        reliability: Some(ReliabilityConfig::default()),
-        ..Default::default()
-    };
+    let config = ServerConfig::default();
     let mut server = Server::with_full_config(
         incoming_rx,
         outgoing_tx,

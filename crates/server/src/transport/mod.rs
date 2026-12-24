@@ -9,7 +9,9 @@ pub mod reliable;
 pub mod udp;
 pub mod websocket;
 
-pub use kudel_protocol::{CloseReason, PeerIdentity, TransportCommand, TransportEvent};
+pub use kudel_protocol::{
+    CloseReason, PeerIdentity, ReliabilitySupport, TransportCommand, TransportEvent,
+};
 pub use memory::{MemoryConnector, MemoryServer};
 pub use mux::{Mux, MuxError};
 pub use reliable::{Reliable, ReliableServerLink};

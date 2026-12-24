@@ -39,6 +39,22 @@ impl PeerIdentity {
     }
 }
 
+/// Whether a connection provides the library's delivery modes: retransmission,
+/// ordering and removal of duplicates (see [`ReliabilityMode`](crate::ReliabilityMode)).
+///
+/// The client's `ClientConfig::reliability` must match, or its HELLO is rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReliabilitySupport {
+    /// No. The connection is either a plain ordered stream, such as WebSocket, or
+    /// not reliable at all.
+    #[default]
+    Off,
+    /// Yes, by the transport itself or by a reliability link on top of it.
+    On,
+    /// The connection loses and reorders nothing, so the client may choose.
+    ClientChoice,
+}
+
 /// Why a connection ended.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -81,6 +97,7 @@ pub enum TransportEvent {
     Opened {
         session_id: SessionId,
         identity: PeerIdentity,
+        reliability: ReliabilitySupport,
     },
     Message(SessionEnvelope),
     /// The connection ended without the server asking for it.

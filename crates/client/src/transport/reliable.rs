@@ -29,6 +29,9 @@ use std::time::Duration;
 /// Channel buffer between the decorator and the wrapped transport.
 const LINK_BUFFER: usize = 256;
 
+/// Time the application has to take the last messages of a finished transport.
+const DRAIN_GRACE: Duration = Duration::from_secs(1);
+
 /// Wraps an unreliable [`Transport`] with the reliability layer (ACK +
 /// retransmit + ordering + per-mode TTL), presenting a reliable `Transport`.
 pub struct ReliableLink<T: Transport> {
@@ -146,7 +149,11 @@ impl<T: Transport> Transport for ReliableLink<T> {
         tokio::pin!(network, bridge);
         tokio::select! {
             biased;
-            result = &mut network => result,
+            result = &mut network => {
+                // Pass on what arrived before the end: often a DISCONNECT that says why.
+                let _ = tokio::time::timeout(DRAIN_GRACE, bridge).await;
+                result
+            }
             _ = &mut bridge => {
                 // Give the transport a bounded chance to drain the final DISCONNECT.
                 match tokio::time::timeout(Duration::from_millis(100), &mut network).await {

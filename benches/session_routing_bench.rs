@@ -4,8 +4,8 @@ use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criteri
 use kudel_protocol::{
     messages::{routes, Hello},
     resume::ResumeRequest,
-    CodecType, Envelope, EnvelopeFlags, SessionEnvelope, SessionId, TransportEvent,
-    CURRENT_PROTOCOL_VERSION, MIN_PROTOCOL_VERSION,
+    CodecType, Envelope, EnvelopeFlags, ReliabilitySupport, SessionEnvelope, SessionId,
+    TransportEvent, CURRENT_PROTOCOL_VERSION, MIN_PROTOCOL_VERSION,
 };
 use kudel_server::{Server, ServerConfig};
 use tokio::sync::mpsc;
@@ -29,7 +29,6 @@ fn bench_session_routing(c: &mut Criterion) {
                 json,
                 ServerConfig {
                     guest_resume: Some(Default::default()),
-                    reliability: Some(Default::default()),
                     ..Default::default()
                 },
                 None,
@@ -52,6 +51,7 @@ fn bench_session_routing(c: &mut Criterion) {
                     .send(TransportEvent::Opened {
                         session_id: target,
                         identity: Default::default(),
+                        reliability: ReliabilitySupport::On,
                     })
                     .await
                     .unwrap();

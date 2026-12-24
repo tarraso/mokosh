@@ -421,7 +421,6 @@ fn game(guest_resume: bool, quic: QuicConfig) -> Game {
         tx,
     } = host(quic);
     let config = ServerConfig {
-        reliability: Some(ReliabilityConfig::default()),
         guest_resume: guest_resume.then(Default::default),
         ..Default::default()
     };

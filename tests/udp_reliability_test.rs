@@ -137,7 +137,7 @@ impl Drop for RawUdpHarness {
 async fn spawn_raw_udp_harness(
     udp_config: UdpSessionRateLimitConfig,
     reliability: ReliabilityConfig,
-    mut server_config: ServerConfig,
+    server_config: ServerConfig,
 ) -> RawUdpHarness {
     let probe = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let server_addr = probe.local_addr().unwrap();
@@ -161,8 +161,6 @@ async fn spawn_raw_udp_harness(
     let (srv_in_rx, srv_out_tx) = ReliableServerLink::new(reliability.clone())
         .with_tick(Duration::from_millis(10))
         .spawn(t_in_rx, t_out_tx);
-    server_config.reliability = Some(reliability);
-    server_config.retransmit_tick = Duration::from_millis(10);
     let mut server = Server::with_full_config(
         srv_in_rx,
         srv_out_tx,
@@ -320,11 +318,7 @@ async fn udp_reliable_ordered_end_to_end() {
         .with_tick(Duration::from_millis(10))
         .spawn(t_in_rx, t_out_tx);
 
-    let server_cfg = ServerConfig {
-        reliability: Some(fast_reliability()),
-        retransmit_tick: Duration::from_millis(10),
-        ..Default::default()
-    };
+    let server_cfg = ServerConfig::default();
     let mut server = Server::with_full_config(
         srv_in_rx,
         srv_out_tx,
@@ -455,11 +449,7 @@ async fn udp_encrypted_reliable_end_to_end() {
     let (srv_in_rx, srv_out_tx) = ReliableServerLink::new(fast_reliability())
         .with_tick(Duration::from_millis(10))
         .spawn(t_in_rx, t_out_tx);
-    let server_cfg = ServerConfig {
-        reliability: Some(fast_reliability()),
-        retransmit_tick: Duration::from_millis(10),
-        ..Default::default()
-    };
+    let server_cfg = ServerConfig::default();
     let mut server = Server::with_full_config(
         srv_in_rx,
         srv_out_tx,
@@ -588,11 +578,7 @@ async fn udp_client_handle_reliable_to_server() {
         .with_tick(Duration::from_millis(10))
         .spawn(t_in_rx, t_out_tx);
 
-    let server_cfg = ServerConfig {
-        reliability: Some(fast_reliability()),
-        retransmit_tick: Duration::from_millis(10),
-        ..Default::default()
-    };
+    let server_cfg = ServerConfig::default();
     let mut server = Server::with_full_config(
         srv_in_rx,
         srv_out_tx,

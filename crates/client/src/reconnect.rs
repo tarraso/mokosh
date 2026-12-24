@@ -494,9 +494,16 @@ impl<F> ReconnectingClient<F> {
                 _ = tokio::time::sleep_until(deadline), if connected_at.is_none() => break Attempt::Deadline,
                 result = &mut network => {
                     network_done = true;
-                    let failure = match result {
-                        Ok(()) => ReconnectFailure::IncomingClosed,
-                        Err(error) => {
+                    // The client may still have to read why the server closed the connection.
+                    let last_words = tokio::select! {
+                        exit = tokio::time::timeout(SHUTDOWN_GRACE, &mut client_loop) => exit.ok(),
+                        () = discard(&mut game_rx) => None,
+                    };
+                    let failure = match (last_words, result) {
+                        (Some(Ok(ClientExit::ServerDisconnect(disconnect))), _) => ReconnectFailure::ServerDisconnect(disconnect),
+                        (Some(Err(ClientError::HelloRejected(error))), _) => ReconnectFailure::HelloRejected(error),
+                        (_, Ok(())) => ReconnectFailure::IncomingClosed,
+                        (_, Err(error)) => {
                             let retryable = is_retryable(&error);
                             ReconnectFailure::Transport { message: error.to_string(), retryable }
                         }
@@ -595,6 +602,19 @@ impl<F> ReconnectingClient<F> {
         };
         self.shared.clear();
         drop(client_loop);
+        // A refused resume is a better answer than the DISCONNECT that follows it.
+        let outcome = match outcome {
+            Attempt::Failed { failure, stable } => {
+                let refused = std::iter::from_fn(|| resume_rx.try_recv().ok())
+                    .filter(|envelope| envelope.route_id == routes::RESUME_ERROR)
+                    .find_map(|envelope| codec.decode::<ResumeError>(&envelope.payload).ok());
+                Attempt::Failed {
+                    failure: refused.map_or(failure, ReconnectFailure::ResumeRejected),
+                    stable,
+                }
+            }
+            other => other,
+        };
         // This control packet is best effort; game commands from the dead client
         // are never forwarded into another attempt.
         if !network_done && (!self.config.guest_resume || matches!(outcome, Attempt::Stopped)) {
@@ -648,6 +668,12 @@ impl Drop for RunGuard {
             self.0.state.send_replace(ReconnectState::Stopped);
         }
     }
+}
+
+/// Throws messages away so that whoever sends them is not held up. Never returns.
+async fn discard(messages: &mut mpsc::Receiver<Envelope>) {
+    while messages.recv().await.is_some() {}
+    std::future::pending().await
 }
 
 async fn cancelled(cancel: &mut watch::Receiver<bool>) {

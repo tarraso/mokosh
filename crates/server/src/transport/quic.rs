@@ -12,8 +12,8 @@ use kudel_protocol::quic::{
     MAX_CLOSE_TIME,
 };
 use kudel_protocol::{
-    CloseReason, Envelope, PeerIdentity, SessionEnvelope, SessionId, TransportCommand,
-    TransportEvent,
+    CloseReason, Envelope, PeerIdentity, ReliabilitySupport, SessionEnvelope, SessionId,
+    TransportCommand, TransportEvent,
 };
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -25,7 +25,7 @@ use tokio::task::JoinSet;
 /// QUIC server that accepts connections and bridges them to envelope channels.
 ///
 /// Do not add a `ReliableServerLink`: QUIC provides every delivery mode itself.
-/// Set `reliability: Some(..)` in `ServerConfig` (and in the clients' config).
+/// Clients must set `reliability: Some(..)` in their config.
 pub struct QuicServer {
     endpoint: quinn::Endpoint,
     identity: QuicIdentity,
@@ -196,6 +196,7 @@ async fn serve(
     let opened = TransportEvent::Opened {
         session_id,
         identity: PeerIdentity::Anonymous,
+        reliability: ReliabilitySupport::On,
     };
     if incoming_tx.send(opened).await.is_err() {
         return;

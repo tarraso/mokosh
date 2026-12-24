@@ -74,7 +74,7 @@ pub use messages::{
     MessageDropped, Ping, Pong,
 };
 pub use payload::{open_payload, PayloadError};
-pub use peer::{CloseReason, PeerIdentity, TransportCommand, TransportEvent};
+pub use peer::{CloseReason, PeerIdentity, ReliabilitySupport, TransportCommand, TransportEvent};
 pub use reliability::{
     ExpiredMessage, Inbound, MonoMillisecond, ReceiveOutcome, ReliabilityConfig, ReliabilityMode,
     ReliablePipe, SessionPipe, TickOutput, WindowFull,

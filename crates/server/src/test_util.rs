@@ -1,7 +1,8 @@
 //! Channel ends of a pretend transport that opens a connection before each HELLO.
 
 use kudel_protocol::{
-    messages::routes, PeerIdentity, SessionEnvelope, TransportCommand, TransportEvent,
+    messages::routes, PeerIdentity, ReliabilitySupport, SessionEnvelope, TransportCommand,
+    TransportEvent,
 };
 use tokio::sync::mpsc::{self, error::TryRecvError};
 
@@ -20,6 +21,7 @@ impl Events {
         let opened = TransportEvent::Opened {
             session_id,
             identity,
+            reliability: ReliabilitySupport::ClientChoice,
         };
         self.0.send(opened).await.unwrap();
     }

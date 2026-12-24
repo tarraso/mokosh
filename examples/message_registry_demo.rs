@@ -19,8 +19,8 @@ use kudel_client::Client;
 use kudel_protocol::messages::{routes, Hello};
 use kudel_protocol::{
     calculate_global_schema_hash, codec::Codec, CodecType, Envelope, EnvelopeFlags, GameMessage,
-    MessageRegistry, PeerIdentity, SessionEnvelope, SessionId, TransportCommand, TransportEvent,
-    CURRENT_PROTOCOL_VERSION, MIN_PROTOCOL_VERSION,
+    MessageRegistry, PeerIdentity, ReliabilitySupport, SessionEnvelope, SessionId,
+    TransportCommand, TransportEvent, CURRENT_PROTOCOL_VERSION, MIN_PROTOCOL_VERSION,
 };
 use kudel_protocol_derive::GameMessage;
 use kudel_server::Server;
@@ -263,6 +263,7 @@ async fn demo_server_type_safe() {
     let opened = TransportEvent::Opened {
         session_id,
         identity: PeerIdentity::Anonymous,
+        reliability: ReliabilitySupport::Off,
     };
     incoming_tx.send(opened).await.unwrap();
     let hello = SessionEnvelope::new(session_id, hello);

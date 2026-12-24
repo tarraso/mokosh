@@ -66,7 +66,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         guest_resume: Some(Default::default()),
         keepalive_interval: Duration::from_secs(1),
         connection_timeout: Duration::from_secs(3),
-        reliability: Some(ReliabilityConfig::default()),
         ..Default::default()
     };
     let mut server = Server::with_full_config(

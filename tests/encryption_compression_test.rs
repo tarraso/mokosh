@@ -175,6 +175,7 @@ where
     let opened = TransportEvent::Opened {
         session_id: session,
         identity: Default::default(),
+        reliability: Default::default(),
     };
     to_server.send(opened).await.unwrap();
     tokio::spawn(async move {

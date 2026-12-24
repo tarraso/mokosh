@@ -7,8 +7,8 @@ use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use kudel_protocol::messages::routes;
 use kudel_protocol::{
-    CloseReason, Envelope, PeerIdentity, SessionEnvelope, SessionId, TransportCommand,
-    TransportEvent,
+    CloseReason, Envelope, PeerIdentity, ReliabilitySupport, SessionEnvelope, SessionId,
+    TransportCommand, TransportEvent,
 };
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -231,6 +231,7 @@ async fn serve(
     let opened = TransportEvent::Opened {
         session_id,
         identity: PeerIdentity::Anonymous,
+        reliability: ReliabilitySupport::Off,
     };
     if incoming_tx.send(opened).await.is_err() {
         return;

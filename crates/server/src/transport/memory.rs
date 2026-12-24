@@ -7,8 +7,8 @@ use super::ServerTransport;
 use async_trait::async_trait;
 pub use kudel_protocol::memory::{MemoryTransport, MemoryTransportError};
 use kudel_protocol::{
-    CloseReason, Envelope, PeerIdentity, SessionEnvelope, SessionId, TransportCommand,
-    TransportEvent,
+    CloseReason, Envelope, PeerIdentity, ReliabilitySupport, SessionEnvelope, SessionId,
+    TransportCommand, TransportEvent,
 };
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -147,6 +147,7 @@ async fn read(
     let opened = TransportEvent::Opened {
         session_id,
         identity,
+        reliability: ReliabilitySupport::ClientChoice,
     };
     if events.send(opened).await.is_err() {
         return None;

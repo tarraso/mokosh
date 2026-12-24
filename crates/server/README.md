@@ -37,10 +37,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (incoming, outgoing, _task) = link.wrap(transport).start();
 
     let json = CodecType::from_id(1)?;
-    let config = ServerConfig {
-        reliability: Some(ReliabilityConfig::default()),
-        ..Default::default()
-    };
+    let config = ServerConfig::default();
     let mut server = Server::with_full_config(
         incoming, outgoing, json, json, config, None, None, NoCompressor, NoEncryptor,
     );

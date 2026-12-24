@@ -30,8 +30,8 @@ use super::{ServerTransport, CHANNEL_CAPACITY};
 use async_trait::async_trait;
 use kudel_protocol::messages::{routes, GAME_MESSAGES_START};
 use kudel_protocol::{
-    Bridge, CodecType, Envelope, PeerSet, ReliabilityConfig, ReliablePipe, SessionEnvelope,
-    SessionId, TransportCommand, TransportEvent,
+    Bridge, CodecType, Envelope, PeerSet, ReliabilityConfig, ReliabilitySupport, ReliablePipe,
+    SessionEnvelope, SessionId, TransportCommand, TransportEvent,
 };
 use std::collections::HashMap;
 use std::time::Duration;
@@ -196,9 +196,17 @@ impl PeerSet for SessionPeers {
     ) -> Result<((SessionId, bool), Envelope), TransportEvent> {
         match event {
             TransportEvent::Message(msg) => Ok(((msg.session_id, msg.protected), msg.envelope)),
-            TransportEvent::Opened { session_id, .. } => {
+            TransportEvent::Opened {
+                session_id,
+                identity,
+                ..
+            } => {
                 self.sessions.insert(session_id, PerSession::new(&self.cfg));
-                Err(event)
+                Err(TransportEvent::Opened {
+                    session_id,
+                    identity,
+                    reliability: ReliabilitySupport::On,
+                })
             }
             TransportEvent::Closed { session_id, .. } => {
                 self.sessions.remove(&session_id);
