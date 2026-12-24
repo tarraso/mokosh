@@ -362,3 +362,8 @@ mod tests {
         assert!(buffer.is_empty());
     }
 }
+
+/// Compiles the code in the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
