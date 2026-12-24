@@ -3,7 +3,7 @@
 //! Tests client-side prediction, server authoritative simulation,
 //! and reconciliation algorithms.
 
-use kudel_protocol::SessionId;
+use kudel_protocol::{PlayerId, SessionId};
 use kudel_protocol_derive::GameMessage;
 use kudel_simulation::{
     client_predictor::ClientPredictor, server_simulation::ServerSimulation, Simulation,
@@ -35,7 +35,7 @@ impl Simulation for TestSimulation {
     type Input = TestInput;
     type State = TestState;
 
-    fn apply_input(&mut self, input: &TestInput, _delta_time: f32) {
+    fn apply_input(&mut self, _player: PlayerId, input: &TestInput, _delta_time: f32) {
         self.value += input.delta;
     }
 
@@ -61,7 +61,8 @@ impl Simulation for TestSimulation {
 fn test_client_prediction_no_lag() {
     // Test that client prediction matches server when there's no lag
 
-    let mut client_predictor = ClientPredictor::new(TestSimulation { value: 0.0 });
+    let mut client_predictor =
+        ClientPredictor::new(TestSimulation { value: 0.0 }, SessionId::new_v4());
     let mut server_simulation = ServerSimulation::new(TestSimulation { value: 0.0 });
     let session_id = SessionId::new_v4();
 
@@ -88,7 +89,8 @@ fn test_client_prediction_no_lag() {
 fn test_reconciliation_corrects_divergence() {
     // Test that reconciliation corrects client when prediction diverges from server
 
-    let mut client_predictor = ClientPredictor::new(TestSimulation { value: 0.0 });
+    let mut client_predictor =
+        ClientPredictor::new(TestSimulation { value: 0.0 }, SessionId::new_v4());
     let mut server_simulation = ServerSimulation::new(TestSimulation { value: 0.0 });
     let session_id = SessionId::new_v4();
 
@@ -121,7 +123,8 @@ fn test_reconciliation_corrects_divergence() {
 fn test_input_replay_during_reconciliation() {
     // Test that pending inputs are replayed correctly during reconciliation
 
-    let mut client_predictor = ClientPredictor::new(TestSimulation { value: 0.0 });
+    let mut client_predictor =
+        ClientPredictor::new(TestSimulation { value: 0.0 }, SessionId::new_v4());
     let mut server_simulation = ServerSimulation::new(TestSimulation { value: 0.0 });
     let session_id = SessionId::new_v4();
 
@@ -193,8 +196,8 @@ fn test_deterministic_simulation() {
     let sim1 = TestSimulation { value: 0.0 };
     let sim2 = TestSimulation { value: 0.0 };
 
-    let mut client1 = ClientPredictor::new(sim1);
-    let mut client2 = ClientPredictor::new(sim2);
+    let mut client1 = ClientPredictor::new(sim1, SessionId::new_v4());
+    let mut client2 = ClientPredictor::new(sim2, SessionId::new_v4());
 
     // Apply same inputs to both clients
     for i in 0..10 {
@@ -246,7 +249,8 @@ fn test_server_rejects_invalid_sequence() {
 fn test_client_removes_confirmed_inputs() {
     // Test that client removes inputs from buffer after server confirmation
 
-    let mut client_predictor = ClientPredictor::new(TestSimulation { value: 0.0 });
+    let mut client_predictor =
+        ClientPredictor::new(TestSimulation { value: 0.0 }, SessionId::new_v4());
     let mut server_simulation = ServerSimulation::new(TestSimulation { value: 0.0 });
     let session_id = SessionId::new_v4();
 

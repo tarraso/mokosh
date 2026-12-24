@@ -461,13 +461,8 @@ impl Simulation for PlatformerSimulation {
     type Input = PlayerInput;
     type State = GameState;
 
-    fn apply_input(&mut self, input: &PlayerInput, _delta_time: f32) {
-        // Note: In a real implementation, you'd need to know which player this input is for
-        // For now, we'll apply to the first player (single-player prediction)
-        // Multi-player needs input tagging with player_id
-        if let Some((&player_id, _)) = self.players.iter().next() {
-            self.apply_input_to_player(player_id, input);
-        }
+    fn apply_input(&mut self, player: PlayerId, input: &PlayerInput, _delta_time: f32) {
+        self.apply_input_to_player(player, input);
     }
 
     fn step(&mut self, delta_time: f32) {
@@ -529,6 +524,43 @@ impl Simulation for PlatformerSimulation {
                 self.boxes[i].velocity = box_state.velocity;
                 self.boxes[i].on_ground = box_state.on_ground;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kudel_protocol::SessionId;
+    use kudel_simulation::client_predictor::ClientPredictor;
+    use kudel_simulation::server_simulation::ServerSimulation;
+
+    #[test]
+    fn input_moves_only_the_player_who_sent_it() {
+        let players: Vec<PlayerId> = (0..8).map(|_| SessionId::new_v4().into()).collect();
+        let mut world = PlatformerSimulation::new();
+        for player in &players {
+            world.add_player(*player);
+        }
+        let right = PlayerInput {
+            move_x: 1.0,
+            jump: false,
+        };
+        for mover in players {
+            let moving = |sim: &PlatformerSimulation| -> Vec<PlayerId> {
+                let players = sim.players.values();
+                let moving = players.filter(|p| p.velocity.x > 0.0);
+                moving.map(|p| p.player_id).collect()
+            };
+            let mut server = ServerSimulation::new(world.clone());
+            server
+                .apply_client_input(mover, 1, right.clone(), 0.016)
+                .unwrap();
+            assert_eq!(moving(server.simulation()), [mover]);
+
+            let mut client = ClientPredictor::new(world.clone(), mover);
+            client.apply_local_input(right.clone(), 0.016);
+            assert_eq!(moving(client.simulation()), [mover]);
         }
     }
 }

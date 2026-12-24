@@ -16,6 +16,7 @@
 //!
 //! ```rust
 //! use kudel_simulation::Simulation;
+//! use kudel_protocol::PlayerId;
 //! use serde::{Serialize, Deserialize};
 //! use kudel_protocol_derive::GameMessage;
 //!
@@ -42,7 +43,7 @@
 //!     type Input = MovementInput;
 //!     type State = GameState;
 //!
-//!     fn apply_input(&mut self, input: &MovementInput, delta_time: f32) {
+//!     fn apply_input(&mut self, _player: PlayerId, input: &MovementInput, delta_time: f32) {
 //!         self.velocity = input.direction;
 //!     }
 //!
@@ -68,6 +69,8 @@
 pub mod client_predictor;
 pub mod server_simulation;
 
+use kudel_protocol::PlayerId;
+
 /// Core simulation trait implemented by games for client-side prediction
 ///
 /// This trait defines the interface for a deterministic game simulation that
@@ -88,6 +91,7 @@ pub mod server_simulation;
 ///
 /// ```rust
 /// # use kudel_simulation::Simulation;
+/// # use kudel_protocol::PlayerId;
 /// # use serde::{Serialize, Deserialize};
 /// # use kudel_protocol_derive::GameMessage;
 /// #
@@ -107,7 +111,7 @@ pub mod server_simulation;
 ///     type Input = Input;
 ///     type State = GameState;
 ///
-///     fn apply_input(&mut self, input: &Input, _dt: f32) {
+///     fn apply_input(&mut self, _player: PlayerId, input: &Input, _dt: f32) {
 ///         self.x += input.dx;
 ///     }
 ///
@@ -144,6 +148,7 @@ pub trait Simulation: Clone {
     ///
     /// # Arguments
     ///
+    /// - `player`: Player who sent the input. Inputs for unknown players must be ignored.
     /// - `input`: Player input to apply
     /// - `delta_time`: Time delta for input application (for time-based actions)
     ///
@@ -152,7 +157,7 @@ pub trait Simulation: Clone {
     /// This method MUST be deterministic: same input + same delta_time = same result.
     /// Non-deterministic behavior (random numbers, time-based logic) will cause
     /// client-server divergence.
-    fn apply_input(&mut self, input: &Self::Input, delta_time: f32);
+    fn apply_input(&mut self, player: PlayerId, input: &Self::Input, delta_time: f32);
 
     /// Step the simulation forward by delta_time
     ///

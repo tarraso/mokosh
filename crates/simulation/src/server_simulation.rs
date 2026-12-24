@@ -7,7 +7,7 @@
 //! - Per-client sequence tracking
 
 use crate::Simulation;
-use kudel_protocol::SessionId;
+use kudel_protocol::PlayerId;
 use std::collections::HashMap;
 
 /// Per-client session tracking for input validation
@@ -37,7 +37,7 @@ impl ClientSession {
 /// # use kudel_simulation::{Simulation, server_simulation::ServerSimulation};
 /// # use kudel_protocol::SessionId;
 /// # use serde::{Serialize, Deserialize};
-/// # use kudel_protocol::GameMessage;
+/// # use kudel_protocol::{GameMessage, PlayerId};
 /// # use kudel_protocol_derive::GameMessage;
 /// #
 /// # #[derive(Clone, Serialize, Deserialize, GameMessage)]
@@ -51,7 +51,7 @@ impl ClientSession {
 /// # impl Simulation for GameSim {
 /// #     type Input = Input;
 /// #     type State = GameState;
-/// #     fn apply_input(&mut self, input: &Input, _dt: f32) { self.x += input.dx; }
+/// #     fn apply_input(&mut self, _player: PlayerId, input: &Input, _dt: f32) { self.x += input.dx; }
 /// #     fn step(&mut self, _dt: f32) {}
 /// #     fn snapshot(&self) -> GameState { GameState { x: self.x } }
 /// #     fn restore(&mut self, state: &GameState) { self.x = state.x; }
@@ -82,7 +82,7 @@ pub struct ServerSimulation<S: Simulation> {
     simulation: S,
 
     /// Per-client session tracking for input validation
-    client_sessions: HashMap<SessionId, ClientSession>,
+    client_sessions: HashMap<PlayerId, ClientSession>,
 
     /// Whether to enforce strict sequence ordering
     ///
@@ -127,7 +127,8 @@ impl<S: Simulation> ServerSimulation<S> {
     ///
     /// # Arguments
     ///
-    /// - `session_id`: Client session identifier
+    /// - `player`: The player who sent the input, or their session id if guest
+    ///   resume is not used
     /// - `sequence`: Input sequence number from client
     /// - `input`: Input message to apply
     /// - `delta_time`: Time delta for input application
@@ -143,7 +144,7 @@ impl<S: Simulation> ServerSimulation<S> {
     /// # use kudel_simulation::{Simulation, server_simulation::ServerSimulation};
     /// # use kudel_protocol::SessionId;
     /// # use serde::{Serialize, Deserialize};
-    /// # use kudel_protocol::GameMessage;
+    /// # use kudel_protocol::{GameMessage, PlayerId};
     /// # use kudel_protocol_derive::GameMessage;
     /// #
     /// # #[derive(Clone, Serialize, Deserialize, GameMessage)]
@@ -157,7 +158,7 @@ impl<S: Simulation> ServerSimulation<S> {
     /// # impl Simulation for GameSim {
     /// #     type Input = Input;
     /// #     type State = GameState;
-    /// #     fn apply_input(&mut self, input: &Input, _dt: f32) { self.x += input.dx; }
+    /// #     fn apply_input(&mut self, _player: PlayerId, input: &Input, _dt: f32) { self.x += input.dx; }
     /// #     fn step(&mut self, _dt: f32) {}
     /// #     fn snapshot(&self) -> GameState { GameState { x: self.x } }
     /// #     fn restore(&mut self, state: &GameState) { self.x = state.x; }
@@ -173,22 +174,23 @@ impl<S: Simulation> ServerSimulation<S> {
     /// ```
     pub fn apply_client_input(
         &mut self,
-        session_id: SessionId,
+        player: impl Into<PlayerId>,
         sequence: u32,
         input: S::Input,
         delta_time: f32,
     ) -> Result<u32, ServerSimulationError> {
+        let player = player.into();
         // Get or create client session
         let session = self
             .client_sessions
-            .entry(session_id)
+            .entry(player)
             .or_insert_with(ClientSession::new);
 
         // Validate sequence number
         if sequence <= session.last_sequence {
             // Duplicate or old input - reject
             return Err(ServerSimulationError::InvalidSequence {
-                session_id,
+                player,
                 sequence,
                 last_sequence: session.last_sequence,
             });
@@ -197,20 +199,20 @@ impl<S: Simulation> ServerSimulation<S> {
         if self.strict_ordering && sequence != session.last_sequence + 1 {
             // Out-of-order input in strict mode - reject
             return Err(ServerSimulationError::OutOfOrder {
-                session_id,
+                player,
                 sequence,
                 expected: session.last_sequence + 1,
             });
         }
 
         // Apply input to authoritative simulation
-        self.simulation.apply_input(&input, delta_time);
+        self.simulation.apply_input(player, &input, delta_time);
 
         // Update client's last sequence
         session.last_sequence = sequence;
 
         tracing::debug!(
-            session = %session_id,
+            player = %player,
             sequence,
             "Applied client input to authoritative simulation"
         );
@@ -251,15 +253,16 @@ impl<S: Simulation> ServerSimulation<S> {
     /// Returns the last confirmed sequence for a given client
     ///
     /// Returns `None` if client has not sent any inputs yet.
-    pub fn last_confirmed_sequence(&self, session_id: SessionId) -> Option<u32> {
+    pub fn last_confirmed_sequence(&self, player: impl Into<PlayerId>) -> Option<u32> {
         self.client_sessions
-            .get(&session_id)
+            .get(&player.into())
             .map(|s| s.last_sequence)
     }
 
-    /// Removes a client session (call when client disconnects)
-    pub fn remove_client(&mut self, session_id: SessionId) {
-        self.client_sessions.remove(&session_id);
+    /// Forgets a client (call when it disconnects). A resumed guest starts counting
+    /// from 1 again, so call this when it reconnects, too.
+    pub fn remove_client(&mut self, player: impl Into<PlayerId>) {
+        self.client_sessions.remove(&player.into());
     }
 
     /// Returns the number of active client sessions
@@ -267,8 +270,8 @@ impl<S: Simulation> ServerSimulation<S> {
         self.client_sessions.len()
     }
 
-    /// Returns all active session IDs
-    pub fn active_sessions(&self) -> Vec<SessionId> {
+    /// Returns all players that have sent input
+    pub fn active_players(&self) -> Vec<PlayerId> {
         self.client_sessions.keys().copied().collect()
     }
 }
@@ -277,21 +280,17 @@ impl<S: Simulation> ServerSimulation<S> {
 #[derive(Debug, thiserror::Error)]
 pub enum ServerSimulationError {
     /// Invalid sequence number (duplicate or too old)
-    #[error(
-        "Invalid sequence from session {session_id}: got {sequence}, last was {last_sequence}"
-    )]
+    #[error("Invalid sequence from player {player}: got {sequence}, last was {last_sequence}")]
     InvalidSequence {
-        session_id: SessionId,
+        player: PlayerId,
         sequence: u32,
         last_sequence: u32,
     },
 
     /// Out-of-order sequence in strict mode
-    #[error(
-        "Out-of-order sequence from session {session_id}: got {sequence}, expected {expected}"
-    )]
+    #[error("Out-of-order sequence from player {player}: got {sequence}, expected {expected}")]
     OutOfOrder {
-        session_id: SessionId,
+        player: PlayerId,
         sequence: u32,
         expected: u32,
     },
@@ -300,6 +299,7 @@ pub enum ServerSimulationError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kudel_protocol::SessionId;
     use kudel_protocol_derive::GameMessage;
     use serde::{Deserialize, Serialize};
 
@@ -324,7 +324,7 @@ mod tests {
         type Input = TestInput;
         type State = TestState;
 
-        fn apply_input(&mut self, input: &TestInput, _delta_time: f32) {
+        fn apply_input(&mut self, _player: PlayerId, input: &TestInput, _delta_time: f32) {
             self.x += input.dx;
         }
 
