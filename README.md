@@ -1,177 +1,220 @@
 # Kudel
 
-Kudel is a Rust networking library for authoritative game servers, native clients and browser clients. The workspace includes protocol code, client and server event loops, simulation helpers, Godot bindings and runnable examples.
+Kudel is a Rust networking library for multiplayer games in which the server decides what happens. It carries your messages between a game server and its clients over WebSocket, UDP or QUIC, and works with Bevy, Godot, or no engine at all.
 
-## Features
+> **Status: early (0.1).** The API will change. Read [Known limitations](#known-limitations) before you build on it.
 
-- Native WebSocket and UDP transports, plus browser WebSocket support.
-- JSON, Postcard and raw-byte codecs.
-- Type-safe messages with `#[derive(GameMessage)]` and schema validation.
-- Authentication providers, replay protection, rate limiting, keepalive and RTT measurement.
-- Reliability modes with acknowledgements, retransmission, sequencing and ordering.
-- ChaCha20-Poly1305 encryption and optional Zstd/Lz4 compression.
-- UDP address-validation cookies and authenticated records with session keys and replay protection.
-- Native reconnect coordinator with bounded retries, cancellation and generation-tagged messages.
-- Shared simulation helpers for client prediction and server reconciliation.
-- Godot 4 GDExtension client bindings and Bevy examples.
+## Why Kudel
 
-## Quick Start
+In a multiplayer game the client cannot be trusted: the player controls the machine it runs on. So clients send inputs, the server runs the simulation, and everyone receives the result. Kudel provides the plumbing for that model: connecting, version and schema checks, timeouts, rate limits, reconnecting, and choosing how reliably each message is delivered.
 
-Run commands from the repository root.
+Kudel does not decide what your messages look like. You define Rust types, and they travel as JSON, Postcard or raw bytes.
 
-### Bevy Platformer over WebSocket
+The transport is separate from the game logic. A server that starts on WebSocket can move to UDP or QUIC without changes to its game code. With QUIC, a player can host a game on a local network: others join with an address and a certificate fingerprint, and no domain or certificate authority is needed.
 
-```bash
-# Terminal 1
-cargo run --example bevy_platformer_server
+### What Kudel is not
 
-# Terminal 2
-cargo run --example bevy_platformer_client
-```
+- A complete MMO backend: there are no rooms, matchmaking, databases or scaling across servers.
+- An anti-cheat system. An authoritative server prevents many cheats, but your game still has to validate inputs.
+- An account system. You bring your own `AuthProvider`.
+- A NAT traversal solution. Clients need an address they can reach.
 
-### UDP Platformer
+## Installation
 
 ```bash
-# Terminal 1
-cargo run --example platformer_server_udp
-
-# Terminal 2
-cargo run --example platformer_client_udp
+cargo add kudel kudel-protocol kudel-protocol-derive
+cargo add serde --features derive
+cargo add tokio --features macros,rt-multi-thread,sync
 ```
 
-The CLI client runs for two minutes and preserves its guest game session across network
-changes. Each transport gets a fresh `SessionId`, while `PlayerId` and the character survive
-for 60 seconds after server-side loss detection. Input resumes after the application applies
-and confirms a fresh authoritative snapshot. Server restart or session expiry produces an
-explicit failure; it never silently creates a replacement player. Resume is opt-in in the
-library and requires protected native UDP with reliability. Protocol 2.0 requires upgrading
-both endpoints.
-`kudel_client::reconnect` provides the reusable Rust API.
-Retries default to 10 attempts or 60 seconds per recovery episode, with exponential
-backoff and jitter. A new episode starts only after a connection stays up for 10 seconds
-(`stable_after`), so a flapping server cannot cause unbounded reconnects. Offline sends are
-rejected rather than queued.
+`kudel` re-exports the client and the server. The derive macro needs `kudel-protocol` as a direct dependency.
 
-For the graphical UDP client, use `bevy_platformer_server_udp` and `bevy_platformer_client_udp` instead. The UDP examples enable reliability and datagram encryption with a shared demonstration PSK. Use a separately generated secret key for your own deployment.
+| Feature | Default | Enables |
+|---------|---------|---------|
+| `native` | yes | Server, simulation helpers, and the native WebSocket and UDP transports |
+| `quic` | no | The QUIC transport |
+| `compression` | with `native` | Zstd and Lz4 payload compression |
+| `wasm` | no | The browser client; use it with `--no-default-features` |
 
-### Browser Client
+## Example
 
-```bash
-rustup target add wasm32-unknown-unknown
-cargo build --example bevy_platformer_client_wasm \
-    --target wasm32-unknown-unknown --release \
-    --no-default-features --features wasm
-```
+This program runs a server and a client together. Copy it into `src/main.rs`, and it prints `x is now 1`.
 
-See the [Bevy example README](examples/platformer_bevy/README.md) for browser serving instructions and the [Godot example README](examples/platformer/README.md) for the GDExtension client.
-
-## Workspace
-
-| Package | Source | Responsibility |
-|---------|--------|----------------|
-| `kudel-protocol` | [crates/protocol](crates/protocol) | Envelopes, codecs, authentication, encryption, reliability and transport traits |
-| `kudel-protocol-derive` | [crates/protocol-derive](crates/protocol-derive) | The `GameMessage` derive macro |
-| `kudel-server` | [crates/server](crates/server) | Authoritative server event loop and transports |
-| `kudel-client` | [crates/client](crates/client) | Client event loop, message handles and transports |
-| `kudel-simulation` | [crates/simulation](crates/simulation) | Prediction and reconciliation helpers |
-| `kudel-bindings` | [crates/godot-bindings](crates/godot-bindings) | Godot `NetClient` GDExtension |
-| `kudel-examples-shared` | [crates/examples-shared](crates/examples-shared) | Shared example messages and platformer physics |
-
-The [protocol README](crates/protocol/README.md) describes the envelope format. The UDP record format, key schedule and replay checks are documented in [udp_record.rs](crates/protocol/src/udp_record.rs). Address-validation message layouts are in [udp_validation.rs](crates/protocol/src/udp_validation.rs).
-
-## Usage
-
-### Define a Game Message
-
-```rust
+```rust,no_run
+use kudel::client::transport::{websocket::WebSocketClient, Transport};
+use kudel::client::Client;
+use kudel::protocol::{CodecType, ReliabilityMode};
+use kudel::server::{transport::websocket::WebSocketServer, GameEvent, Server};
 use kudel_protocol_derive::GameMessage;
 use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, oneshot};
 
+// Messages are ordinary types with a route number. Numbers below 100 are reserved.
 #[derive(Serialize, Deserialize, GameMessage)]
 #[route_id = 100]
-struct PlayerInput {
-    move_x: f32,
-    jump: bool,
+struct Move {
+    x: f32,
+}
+
+#[derive(Clone, Serialize, Deserialize, GameMessage)]
+#[route_id = 101]
+struct World {
+    x: f32,
+}
+
+type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+async fn server(ready: oneshot::Sender<()>) -> Result {
+    // Two channels connect the transport to the event loop.
+    let (incoming_tx, incoming_rx) = mpsc::channel(100);
+    let (outgoing_tx, outgoing_rx) = mpsc::channel(100);
+    let transport = WebSocketServer::new("127.0.0.1:8080".parse()?);
+    tokio::spawn(transport.run(incoming_tx, outgoing_rx, Some(ready)));
+
+    let mut server = Server::new(incoming_rx, outgoing_tx);
+    let mut world = World { x: 0.0 };
+    loop {
+        match server.tick().await? {
+            Some(GameEvent::PlayerConnected(session)) => println!("{session} joined"),
+            Some(GameEvent::GameMessage { envelope, .. }) if envelope.route_id == 100 => {
+                let codec = CodecType::from_id(envelope.codec_id)?;
+                if let Ok(input) = codec.decode::<Move>(&envelope.payload) {
+                    world.x += input.x.clamp(-1.0, 1.0); // never trust the client
+                    server.broadcast(world.clone()).await?;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result {
+    let (ready_tx, ready_rx) = oneshot::channel();
+    tokio::spawn(server(ready_tx));
+    ready_rx.await?;
+
+    let (incoming_tx, incoming_rx) = mpsc::channel(100);
+    let (outgoing_tx, outgoing_rx) = mpsc::channel(100);
+    let (game_tx, mut game_rx) = mpsc::channel(100);
+    let transport = WebSocketClient::new("ws://127.0.0.1:8080");
+    tokio::spawn(transport.run(incoming_tx, outgoing_rx));
+
+    // The event loop runs in the background; the handle sends messages through it.
+    let mut client = Client::with_game_messages(incoming_rx, outgoing_tx, Some(game_tx));
+    let handle = client.handle();
+    let mut connected = client.subscribe_connected();
+    client.connect().await?;
+    tokio::spawn(client.run());
+    connected.wait_for(|hello| hello.is_some()).await?;
+
+    let json = CodecType::from_id(1)?;
+    handle.send_message(json, &Move { x: 1.0 }, ReliabilityMode::Reliable, None)?;
+    if let Some(envelope) = game_rx.recv().await {
+        let world: World = json.decode(&envelope.payload)?;
+        println!("x is now {}", world.x);
+    }
+    Ok(())
 }
 ```
 
-The [message registry demo](examples/message_registry_demo.rs) shows registration, encoding and schema validation. For complete transport and event-loop setup, use the [UDP client](examples/platformer/client_udp.rs) and [server](examples/platformer/server_udp.rs).
+Next steps: the [UDP server](examples/platformer/server_udp.rs) and [client](examples/platformer/client_udp.rs) show reconnecting and session resume, and the [QUIC server](examples/platformer/server_quic.rs) shows how a player can host.
 
-Godot message handling is demonstrated by [platformer_client.gd](examples/platformer/godot-client/scripts/platformer_client.gd). Shared authoritative physics is implemented in [platformer.rs](crates/examples-shared/src/platformer.rs), and [prediction_demo.rs](examples/prediction_demo.rs) demonstrates the simulation helpers.
+## Choosing a transport
 
-## Examples
+| | WebSocket | UDP | QUIC |
+|---|---|---|---|
+| Runs in browsers | yes | no | no |
+| A lost packet delays later messages | yes | only ordered ones | only ordered ones |
+| Encryption | browsers only, through a TLS proxy | shared key | always |
+| The client verifies the server | browsers only, through a TLS proxy | anyone with the key | certificate fingerprint |
+| Resuming a session after a disconnect | no | yes | yes |
 
-Each name below can be run with `cargo run --example NAME`, except the browser client, which targets WASM.
+On UDP and QUIC every message has a delivery mode: `Unreliable`, `UnreliableSequenced` (only newer ones count), `Reliable`, or `ReliableOrdered`. Both ends must set `reliability` in their config. UDP also needs the `ReliableLink` and `ReliableServerLink` wrappers; QUIC does not.
 
-| Name | Source | Description |
-|------|--------|-------------|
-| `platformer_server` | [server.rs](examples/platformer/server.rs) | WebSocket server for the Godot client |
-| `platformer_server_udp` | [server_udp.rs](examples/platformer/server_udp.rs) | UDP server with reliability and datagram encryption |
-| `platformer_client_udp` | [client_udp.rs](examples/platformer/client_udp.rs) | Headless UDP client |
-| `bevy_platformer_server` | [server.rs](examples/platformer_bevy/server.rs) | WebSocket platformer server |
-| `bevy_platformer_client` | [client.rs](examples/platformer_bevy/client.rs) | Native Bevy WebSocket client |
-| `bevy_platformer_server_udp` | [server_udp.rs](examples/platformer_bevy/server_udp.rs) | UDP platformer server |
-| `bevy_platformer_client_udp` | [client_udp.rs](examples/platformer_bevy/client_udp.rs) | Native Bevy UDP client |
-| `bevy_platformer_client_wasm` | [client_wasm.rs](examples/platformer_bevy/client_wasm.rs) | Browser WebSocket client |
-| `codec_demo` | [codec_demo.rs](examples/codec_demo.rs) | Codec comparison |
-| `auth_demo` | [auth_demo.rs](examples/auth_demo.rs) | Authentication flow |
-| `encryption_compression_demo` | [encryption_compression_demo.rs](examples/encryption_compression_demo.rs) | Payload encryption and compression |
-| `message_registry_demo` | [message_registry_demo.rs](examples/message_registry_demo.rs) | Type-safe messaging and schema validation |
-| `prediction_demo` | [prediction_demo.rs](examples/prediction_demo.rs) | Prediction and reconciliation |
+UDP refuses to start without a key. Generate your own, since the one in the examples is public. Every player has the same key, so it does not protect players from each other. Neither UDP nor QUIC tells the server who a player is.
 
-## Building
+## Status
 
-Use a current stable Rust toolchain. The Godot bindings are configured for the Godot 4.6 API.
+| Component | State |
+|-----------|-------|
+| WebSocket, UDP and QUIC transports | working |
+| JSON, Postcard and raw codecs, schema checks | working |
+| Reconnecting and session resume | working, native UDP and QUIC only |
+| Payload encryption and compression | working, see limitations |
+| Godot client (`NetClient`) | working, WebSocket only |
+| Browser client | working, see limitations |
+| Prediction and reconciliation | experimental |
+| Client authentication | incomplete |
+| Interest management, rooms | planned |
+
+## Known limitations
+
+- **Authentication:** the server supports `AuthProvider`, but the native client cannot send credentials once its event loop is running. For now, check players with your own messages.
+- **Prediction:** reconciliation replays inputs without the physics steps between them, so corrections can be visible.
+- **Browser client:** keepalive and timeouts do not run in WASM, so a lost connection may go unnoticed.
+- **Native WebSocket client:** `wss://` does not work yet, because no root certificates are configured. Use QUIC for encrypted native connections.
+- **Payload encryption** uses one key for all clients and does not protect message headers. Prefer QUIC, or UDP with a key.
+- **Rate limits** apply to game messages, not to control messages such as PING.
+- **`Server::tick()` must not be cancelled** halfway. In a `tokio::select!` next to a timer, a full outgoing channel can lose a reply; give the channels enough capacity.
+
+## Running the demos
+
+Clone the repository and run the commands from its root. Each demo needs a server and one or more clients in separate terminals.
 
 ```bash
-# Native workspace
-cargo build --workspace
+# Bevy window over WebSocket
+cargo run --example bevy_platformer_server
+cargo run --example bevy_platformer_client
 
-# Godot client bindings
-cargo build -p kudel-bindings --release
+# Bevy window over UDP
+cargo run --example bevy_platformer_server_udp
+cargo run --example bevy_platformer_client_udp
 
-# Generated API documentation
-cargo doc --workspace --no-deps
+# Bevy window over QUIC; the server prints the fingerprint
+cargo run --features quic --example platformer_server_quic
+cargo run --features quic --example bevy_platformer_client_quic -- 127.0.0.1:8080 <fingerprint>
 ```
 
-The Godot library is generated under `target/release/`: `libkudel_bindings.dylib` on macOS, `libkudel_bindings.so` on Linux, or `kudel_bindings.dll` on Windows. The example's [kudel.gdextension](examples/platformer/godot-client/kudel.gdextension) describes its library paths.
+Move with A/D or the arrow keys, jump with Space. Two windows show two players in the same world.
 
-## Testing and Benchmarks
+| Example | Shows |
+|---------|-------|
+| [`platformer_server_udp`](examples/platformer/server_udp.rs), [`platformer_client_udp`](examples/platformer/client_udp.rs) | UDP in the terminal, with session resume |
+| [`platformer_server_quic`](examples/platformer/server_quic.rs), [`platformer_client_quic`](examples/platformer/client_quic.rs) | QUIC in the terminal, with session resume |
+| [`platformer_server`](examples/platformer/server.rs) | Server for the [Godot client](examples/platformer/README.md) |
+| [`bevy_platformer_client_wasm`](examples/platformer_bevy/client_wasm.rs) | [Browser client](examples/platformer_bevy/README.md) |
+| [`message_registry_demo`](examples/message_registry_demo.rs) | Schema validation |
+| [`encryption_compression_demo`](examples/encryption_compression_demo.rs) | Payload encryption and compression |
+| [`codec_demo`](examples/codec_demo.rs) | Codec sizes compared |
+| [`prediction_demo`](examples/prediction_demo.rs) | Client-side prediction |
+| [`auth_demo`](examples/auth_demo.rs) | Writing an `AuthProvider` |
+
+## Packages
+
+| Package | Purpose |
+|---------|---------|
+| [`kudel`](src/lib.rs) | Re-exports the packages below |
+| [`kudel-server`](crates/server) | Server event loop and transports |
+| [`kudel-client`](crates/client) | Client event loop, transports and reconnecting |
+| [`kudel-protocol`](crates/protocol) | Message format, codecs, encryption and reliability |
+| [`kudel-protocol-derive`](crates/protocol-derive) | The `GameMessage` derive macro |
+| [`kudel-simulation`](crates/simulation) | Prediction and reconciliation |
+| [`kudel-bindings`](crates/godot-bindings) | Godot 4.6 extension; built from source, not on crates.io |
+
+## Development
+
+Use the current stable Rust toolchain.
 
 ```bash
-cargo test --workspace
+cargo test --workspace --features quic
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-
-# Individual crates and integration tests
-cargo test -p kudel-protocol
-cargo test -p kudel-server
-cargo test -p kudel-client
-cargo test --test udp_reliability_test
-cargo test --test simulation_test
-
-# Benchmarks
-cargo bench --features native --bench envelope_bench
-cargo bench --features native --bench codec_bench
-cargo bench --features compression --bench compression_bench
+cargo clippy --workspace --features quic --all-targets -- -D warnings
+cargo build -p kudel-bindings --release   # Godot library in target/release
 ```
 
-Feature combinations checked by CI are defined in [features.yml](.github/workflows/features.yml).
-
-## Contributing
-
-Contributions are welcome. Include tests for behavior changes and update the relevant README or source documentation when public APIs change.
+Contributions are welcome. Please include tests for changes in behavior.
 
 ## License
 
-MIT - see [LICENSE](LICENSE).
-
-## Credits
-
-- [Tokio](https://tokio.rs/) - Async runtime
-- [tokio-tungstenite](https://github.com/snapview/tokio-tungstenite) - WebSocket transport
-- [Serde](https://serde.rs/) and [Postcard](https://github.com/jamesmunns/postcard) - Serialization
-- [RustCrypto ChaCha20-Poly1305](https://docs.rs/chacha20poly1305/) - Authenticated encryption
-- [BLAKE3](https://github.com/BLAKE3-team/BLAKE3) - Key derivation and keyed hashes
-- [Zstd](https://facebook.github.io/zstd/) and [Lz4](https://lz4.github.io/lz4/) - Compression
-- [godot-rust](https://godot-rust.github.io/) - Godot bindings
+MIT, see [LICENSE](LICENSE).

@@ -1,119 +1,93 @@
+//! WebSocket server transport.
+
+use super::admission::{SessionAdmissionLimiter, SessionRateLimitConfig};
 use bytes::Bytes;
-use futures::StreamExt;
-use kudel_protocol::{Envelope, SessionEnvelope, SessionId};
+use futures::{SinkExt, StreamExt};
+use kudel_protocol::messages::{routes, Disconnect, DisconnectReason};
+use kudel_protocol::{
+    CodecType, Envelope, EnvelopeFlags, SessionEnvelope, SessionId, CURRENT_PROTOCOL_VERSION,
+};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, RwLock};
-use tokio_tungstenite::{accept_async, tungstenite::Message};
+use tokio::sync::{mpsc, Notify};
+use tokio::task::JoinSet;
+use tokio_tungstenite::tungstenite::{protocol::WebSocketConfig, Message};
+use tokio_tungstenite::{accept_async_with_config, WebSocketStream};
+
+/// How long the final messages may take to reach the client.
+const CLOSE_GRACE: Duration = Duration::from_secs(1);
+
+/// Limits that keep a single client from exhausting the server.
+#[derive(Debug, Clone)]
+pub struct WebSocketServerConfig {
+    /// Time a connection has to finish the WebSocket handshake, and then the
+    /// same time again to send HELLO.
+    pub handshake_timeout: Duration,
+
+    /// Largest accepted message.
+    pub max_message_size: usize,
+
+    /// Messages queued per client before it is considered too slow and
+    /// disconnected.
+    pub queue_capacity: usize,
+
+    /// Open connections, including those that have not sent HELLO yet.
+    pub max_connections: usize,
+
+    /// Limit on new connections per source address. Off by default, because
+    /// behind a reverse proxy all clients share the proxy's address. Enable it
+    /// when clients connect directly.
+    pub session_rate_limit: Option<SessionRateLimitConfig>,
+}
+
+impl Default for WebSocketServerConfig {
+    fn default() -> Self {
+        Self {
+            handshake_timeout: Duration::from_secs(5),
+            max_message_size: 1024 * 1024,
+            queue_capacity: 1024,
+            max_connections: 1024,
+            session_rate_limit: None,
+        }
+    }
+}
 
 /// WebSocket server that accepts connections and bridges them to envelope channels
 pub struct WebSocketServer {
     addr: SocketAddr,
+    config: WebSocketServerConfig,
+}
+
+/// Routing entry of a live connection.
+struct Client {
+    outgoing: mpsc::Sender<Envelope>,
+    /// Tells the connection task to give up on a client that cannot keep up.
+    overloaded: Arc<Notify>,
 }
 
 impl WebSocketServer {
     /// Creates a new WebSocket server bound to the given address
     pub fn new(addr: SocketAddr) -> Self {
-        Self { addr }
-    }
-}
-
-/// Handles a single WebSocket connection
-async fn handle_connection(
-    stream: TcpStream,
-    session_id: SessionId,
-    incoming_tx: mpsc::Sender<SessionEnvelope>,
-    mut outgoing_rx: mpsc::Receiver<Envelope>,
-    peer_addr: SocketAddr,
-) -> Result<(), WebSocketServerError> {
-    let ws_stream = accept_async(stream)
-        .await
-        .map_err(|e| WebSocketServerError::WebSocketError(e.to_string()))?;
-
-    tracing::info!(
-        peer = %peer_addr,
-        session = %session_id,
-        "WebSocket handshake completed"
-    );
-
-    let (mut ws_sender, mut ws_receiver) = ws_stream.split();
-
-    loop {
-        tokio::select! {
-            // Handle incoming messages from WebSocket client
-            msg = ws_receiver.next() => {
-                match msg {
-                    Some(Ok(Message::Binary(data))) => {
-                        match Envelope::from_bytes(Bytes::from(data)) {
-                            Ok(envelope) => {
-                                let session_envelope = SessionEnvelope::new(session_id, envelope);
-                                if let Err(e) = incoming_tx.send(session_envelope).await {
-                                    tracing::error!(error = %e, "Failed to send envelope to event loop");
-                                    break;
-                                }
-                            }
-                            Err(e) => {
-                                tracing::error!(peer = %peer_addr, error = %e, "Failed to parse envelope");
-                            }
-                        }
-                    }
-                    Some(Ok(Message::Close(_))) => {
-                        tracing::info!(peer = %peer_addr, session = %session_id, "Client disconnected");
-                        break;
-                    }
-                    Some(Ok(_)) => {
-                        // Ignore text messages and other types
-                    }
-                    Some(Err(e)) => {
-                        tracing::error!(peer = %peer_addr, error = %e, "WebSocket error");
-                        break;
-                    }
-                    None => {
-                        tracing::info!(peer = %peer_addr, session = %session_id, "Connection closed by client");
-                        break;
-                    }
-                }
-            }
-
-            // Handle outgoing messages to WebSocket client
-            Some(envelope) = outgoing_rx.recv() => {
-                use futures::SinkExt;
-                let is_disconnect = envelope.route_id == kudel_protocol::messages::routes::DISCONNECT;
-                let bytes = envelope.to_bytes();
-                if let Err(e) = ws_sender.send(Message::Binary(bytes.to_vec())).await {
-                    tracing::error!(peer = %peer_addr, error = %e, "Failed to send to WebSocket client");
-                    break;
-                }
-                if is_disconnect {
-                    tracing::debug!(
-                        peer = %peer_addr,
-                        session = %session_id,
-                        "Closing connection after server DISCONNECT"
-                    );
-                    break;
-                }
-            }
-
-            else => {
-                tracing::debug!(peer = %peer_addr, session = %session_id, "Connection handler shutting down");
-                break;
-            }
+        Self {
+            addr,
+            config: WebSocketServerConfig::default(),
         }
     }
 
-    tracing::info!(peer = %peer_addr, session = %session_id, "Client connection closed");
-    Ok(())
-}
+    /// Overrides the connection limits.
+    pub fn with_config(mut self, config: WebSocketServerConfig) -> Self {
+        self.config = config;
+        self
+    }
 
-impl WebSocketServer {
     /// Runs the WebSocket server with multi-client session routing
     ///
-    /// This method accepts multiple client connections and routes messages
-    /// based on session IDs. Each client connection is assigned a unique
-    /// session ID, and incoming/outgoing messages are tagged with the
-    /// session ID for proper routing.
+    /// Each connection is assigned a unique session ID, and incoming/outgoing
+    /// messages are tagged with it. Runs until the event loop drops its outgoing
+    /// channel. Dropping the future closes every connection.
     pub async fn run(
         self,
         incoming_tx: mpsc::Sender<SessionEnvelope>,
@@ -131,105 +105,195 @@ impl WebSocketServer {
             let _ = tx.send(());
         }
 
-        // Keep the incoming_tx alive for the lifetime of the server
-        // It will be cloned for each client connection
-        #[allow(unused_variables)]
-        let incoming_tx_keeper = incoming_tx.clone();
-
-        // Map of session_id -> channel sender for routing outgoing messages
-        let clients: Arc<RwLock<HashMap<SessionId, mpsc::Sender<Envelope>>>> =
-            Arc::new(RwLock::new(HashMap::new()));
+        let config = Arc::new(self.config);
+        let mut admission = config
+            .session_rate_limit
+            .clone()
+            .map(|limit| SessionAdmissionLimiter::new(limit, Instant::now()));
+        let mut clients: HashMap<SessionId, Client> = HashMap::new();
+        let mut tasks: JoinSet<SessionId> = JoinSet::new();
 
         loop {
             tokio::select! {
-                accept_result = listener.accept() => {
-                    match accept_result {
-                        Ok((stream, peer_addr)) => {
-                            // Generate unique session ID for this client
-                            let session_id = SessionId::new_v4();
-
-                            tracing::info!(peer = %peer_addr, session = %session_id, "New connection");
-
-                            // Create a channel for outgoing messages to this specific client
-                            let (client_tx, client_rx) = mpsc::channel::<Envelope>(100);
-
-                            // Store the client sender in the routing map
-                            {
-                                let mut clients_lock = clients.write().await;
-                                clients_lock.insert(session_id, client_tx);
-                            }
-
-                            // Clone necessary data for the connection handler
-                            let incoming_tx = incoming_tx.clone();
-                            let clients_clone = clients.clone();
-
-                            tokio::spawn(async move {
-                                let disconnect_tx = incoming_tx.clone();
-                                if let Err(e) = handle_connection(
-                                    stream,
-                                    session_id,
-                                    incoming_tx,
-                                    client_rx,
-                                    peer_addr,
-                                ).await {
-                                    tracing::error!(peer = %peer_addr, session = %session_id, error = %e, "Connection error");
-                                }
-
-                                // Send DISCONNECT notification to Server so it can clean up session state
-                                use kudel_protocol::messages::{routes, Disconnect, DisconnectReason};
-                                use kudel_protocol::{CodecType, Envelope, EnvelopeFlags, CURRENT_PROTOCOL_VERSION};
-
-                                let disconnect = Disconnect {
-                                    reason: DisconnectReason::ClientRequested,
-                                    message: "Connection closed".to_string(),
-                                };
-
-                                if let Ok(payload) = CodecType::from_id(1).unwrap().encode(&disconnect) {
-                                    let disconnect_envelope = Envelope::new_simple(
-                                        CURRENT_PROTOCOL_VERSION,
-                                        1, // JSON codec for control messages
-                                        0,
-                                        routes::DISCONNECT,
-                                        0,
-                                        EnvelopeFlags::RELIABLE,
-                                        payload,
-                                    );
-
-                                    let session_envelope = SessionEnvelope::new(session_id, disconnect_envelope);
-                                    let _ = disconnect_tx.send(session_envelope).await;
-                                    tracing::debug!(session = %session_id, "Sent DISCONNECT notification to Server");
-                                }
-
-                                // Clean up the client from the routing map on disconnect
-                                let mut clients_lock = clients_clone.write().await;
-                                clients_lock.remove(&session_id);
-                                tracing::debug!(session = %session_id, "Removed session from routing table");
-                            });
-                        }
+                accepted = listener.accept() => {
+                    let (stream, peer) = match accepted {
+                        Ok(accepted) => accepted,
                         Err(e) => {
                             tracing::error!(error = %e, "Failed to accept connection");
+                            continue;
                         }
+                    };
+                    if tasks.len() >= config.max_connections
+                        || admission
+                            .as_mut()
+                            .is_some_and(|limit| !limit.try_acquire(peer.ip(), Instant::now()))
+                    {
+                        tracing::debug!(%peer, "Refusing connection: limit reached");
+                        continue;
+                    }
+
+                    let session_id = SessionId::new_v4();
+                    let (outgoing, client_rx) = mpsc::channel(config.queue_capacity.max(1));
+                    let overloaded = Arc::new(Notify::new());
+                    clients.insert(session_id, Client { outgoing, overloaded: overloaded.clone() });
+                    let (config, incoming_tx) = (config.clone(), incoming_tx.clone());
+                    tasks.spawn(async move {
+                        serve(stream, peer, session_id, &config, incoming_tx, client_rx, overloaded)
+                            .await;
+                        session_id
+                    });
+                }
+
+                Some(finished) = tasks.join_next() => {
+                    if let Ok(session_id) = finished {
+                        clients.remove(&session_id);
                     }
                 }
 
-                Some(session_envelope) = outgoing_rx.recv() => {
-                    // Route the envelope to the correct client based on session_id
-                    let session_id = session_envelope.session_id;
-                    let envelope = session_envelope.envelope;
-
-                    let clients_lock = clients.read().await;
-                    if let Some(client_tx) = clients_lock.get(&session_id) {
-                        if let Err(e) = client_tx.send(envelope).await {
-                            tracing::error!(session = %session_id, error = %e, "Failed to route envelope");
-                        }
-                    } else {
-                        tracing::warn!(
-                            session = %session_id,
-                            route_id = envelope.route_id,
-                            "Cannot route envelope: client not connected"
-                        );
+                message = outgoing_rx.recv() => {
+                    let Some(SessionEnvelope { session_id, envelope, .. }) = message else {
+                        break;
+                    };
+                    let Some(client) = clients.get(&session_id) else {
+                        tracing::debug!(session = %session_id, "Cannot route envelope: not connected");
+                        continue;
+                    };
+                    // Never wait here: one slow client must not stall the others.
+                    if client.outgoing.try_send(envelope).is_err() {
+                        client.overloaded.notify_one();
+                        clients.remove(&session_id);
                     }
                 }
+            }
+        }
+
+        // The event loop is gone: let queued messages reach the clients.
+        clients.clear();
+        let _ = tokio::time::timeout(CLOSE_GRACE, async {
+            while tasks.join_next().await.is_some() {}
+        })
+        .await;
+        Ok(())
+    }
+}
+
+/// Runs one connection and reports its end to the event loop.
+async fn serve(
+    stream: TcpStream,
+    peer: SocketAddr,
+    session_id: SessionId,
+    config: &WebSocketServerConfig,
+    incoming_tx: mpsc::Sender<SessionEnvelope>,
+    outgoing_rx: mpsc::Receiver<Envelope>,
+    overloaded: Arc<Notify>,
+) {
+    let limits = WebSocketConfig {
+        max_message_size: Some(config.max_message_size),
+        max_frame_size: Some(config.max_message_size),
+        ..Default::default()
+    };
+    let handshake = accept_async_with_config(stream, Some(limits));
+    let ws = match tokio::time::timeout(config.handshake_timeout, handshake).await {
+        Ok(Ok(ws)) => ws,
+        Ok(Err(error)) => {
+            tracing::debug!(%peer, %error, "WebSocket handshake failed");
+            return;
+        }
+        Err(_) => {
+            tracing::debug!(%peer, "WebSocket handshake timed out");
+            return;
+        }
+    };
+    tracing::info!(%peer, session = %session_id, "WebSocket connection established");
+
+    let hello_deadline = tokio::time::Instant::now() + config.handshake_timeout;
+    let reason = tokio::select! {
+        () = bridge(ws, peer, session_id, hello_deadline, &incoming_tx, outgoing_rx) => {
+            DisconnectReason::ClientRequested
+        }
+        () = overloaded.notified() => {
+            tracing::info!(%peer, session = %session_id, "Disconnecting client: too slow");
+            DisconnectReason::Overloaded
+        }
+    };
+
+    // Tell the event loop the session is over. It ignores this if a DISCONNECT
+    // already ended the session.
+    let disconnect = Disconnect {
+        reason,
+        message: "Connection closed".to_string(),
+    };
+    let codec = CodecType::from_id(1).expect("JSON codec");
+    if let Ok(payload) = codec.encode(&disconnect) {
+        let envelope = Envelope::new_simple(
+            CURRENT_PROTOCOL_VERSION,
+            codec.id(),
+            0,
+            routes::DISCONNECT,
+            0,
+            EnvelopeFlags::RELIABLE,
+            payload,
+        );
+        let _ = incoming_tx
+            .send(SessionEnvelope::new(session_id, envelope))
+            .await;
+    }
+    tracing::info!(%peer, session = %session_id, "Client connection closed");
+}
+
+/// Forwards messages both ways until either side closes the connection.
+async fn bridge(
+    ws: WebSocketStream<TcpStream>,
+    peer: SocketAddr,
+    session_id: SessionId,
+    hello_deadline: tokio::time::Instant,
+    incoming_tx: &mpsc::Sender<SessionEnvelope>,
+    mut outgoing_rx: mpsc::Receiver<Envelope>,
+) {
+    let (mut ws_sender, mut ws_receiver) = ws.split();
+    let mut greeted = false;
+
+    loop {
+        tokio::select! {
+            msg = ws_receiver.next() => match msg {
+                Some(Ok(Message::Binary(data))) => match Envelope::from_bytes(Bytes::from(data)) {
+                    Ok(envelope) => {
+                        greeted |= envelope.route_id == routes::HELLO;
+                        let message = SessionEnvelope::new(session_id, envelope);
+                        if incoming_tx.send(message).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%peer, %error, "Failed to parse envelope");
+                    }
+                },
+                Some(Ok(Message::Close(_))) | None => return,
+                Some(Ok(_)) => {} // text messages and other types
+                Some(Err(error)) => {
+                    tracing::debug!(%peer, %error, "WebSocket error");
+                    return;
+                }
+            },
+
+            envelope = outgoing_rx.recv() => {
+                let Some(envelope) = envelope else { return };
+                let last = envelope.route_id == routes::DISCONNECT;
+                let bytes = envelope.to_bytes();
+                if let Err(error) = ws_sender.send(Message::Binary(bytes.to_vec())).await {
+                    tracing::debug!(%peer, %error, "Failed to send to client");
+                    return;
+                }
+                if last {
+                    return;
+                }
+            }
+
+            // Until HELLO the event loop has no session and would never notice
+            // that this connection is idle.
+            () = tokio::time::sleep_until(hello_deadline), if !greeted => {
+                tracing::debug!(%peer, "Client did not send HELLO in time");
+                return;
             }
         }
     }
@@ -679,5 +743,167 @@ mod tests {
         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
         server_handle.abort();
+    }
+
+    // ---- limits ----
+
+    type Ws = WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+
+    struct Host {
+        url: String,
+        incoming: mpsc::Receiver<SessionEnvelope>,
+        outgoing: mpsc::Sender<SessionEnvelope>,
+    }
+
+    async fn host(config: WebSocketServerConfig) -> Host {
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+        let (incoming_tx, incoming) = mpsc::channel(1024);
+        let (outgoing, outgoing_rx) = mpsc::channel(1024);
+        let (ready_tx, ready) = tokio::sync::oneshot::channel();
+        let server = WebSocketServer::new(addr).with_config(config);
+        tokio::spawn(server.run(incoming_tx, outgoing_rx, Some(ready_tx)));
+        ready.await.unwrap();
+        Host {
+            url: format!("ws://{addr}"),
+            incoming,
+            outgoing,
+        }
+    }
+
+    fn message(route: u16, payload: Vec<u8>) -> Envelope {
+        Envelope::new_simple(1, 1, 0, route, 1, EnvelopeFlags::RELIABLE, payload.into())
+    }
+
+    impl Host {
+        async fn recv(&mut self) -> SessionEnvelope {
+            tokio::time::timeout(Duration::from_secs(5), self.incoming.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+
+        async fn join(&mut self) -> (Ws, SessionId) {
+            let (mut ws, _) = connect_async(&self.url).await.unwrap();
+            let hello = message(routes::HELLO, vec![]).to_bytes().to_vec();
+            ws.send(Message::Binary(hello)).await.unwrap();
+            let received = self.recv().await;
+            assert_eq!(received.envelope.route_id, routes::HELLO);
+            (ws, received.session_id)
+        }
+
+        async fn send(&self, session: SessionId, envelope: Envelope) {
+            let message = SessionEnvelope::new(session, envelope);
+            self.outgoing.send(message).await.unwrap();
+        }
+    }
+
+    /// Waits until the server closes `ws`.
+    async fn closed(mut ws: Ws) {
+        let wait = async { while let Some(Ok(_)) = ws.next().await {} };
+        tokio::time::timeout(Duration::from_secs(5), wait)
+            .await
+            .expect("connection stayed open");
+    }
+
+    #[tokio::test]
+    async fn slow_client_is_dropped_without_stalling_others() {
+        let mut host = host(WebSocketServerConfig {
+            queue_capacity: 16,
+            ..Default::default()
+        })
+        .await;
+        let (_slow, slow_id) = host.join().await; // never reads its socket
+        let (mut healthy, healthy_id) = host.join().await;
+
+        for _ in 0..200 {
+            host.send(slow_id, message(100, vec![0; 200_000])).await;
+            host.send(healthy_id, message(100, vec![1])).await;
+            tokio::time::timeout(Duration::from_secs(5), healthy.next())
+                .await
+                .expect("healthy client is stalled")
+                .unwrap()
+                .unwrap();
+        }
+        // New players can still join.
+        let lost = host.recv().await;
+        assert_eq!(lost.session_id, slow_id);
+        let reason: Disconnect = serde_json::from_slice(&lost.envelope.payload).unwrap();
+        assert_eq!(reason.reason, DisconnectReason::Overloaded);
+        host.join().await;
+    }
+
+    #[tokio::test]
+    async fn silent_connections_are_closed() {
+        let host = host(WebSocketServerConfig {
+            handshake_timeout: Duration::from_millis(200),
+            ..Default::default()
+        })
+        .await;
+        // Stuck before the WebSocket handshake.
+        let address = host.url.trim_start_matches("ws://").to_string();
+        let mut tcp = TcpStream::connect(address).await.unwrap();
+        let mut buf = [0; 1];
+        let read = tokio::io::AsyncReadExt::read(&mut tcp, &mut buf);
+        let read = tokio::time::timeout(Duration::from_secs(5), read).await;
+        assert!(matches!(read.unwrap(), Ok(0) | Err(_)));
+
+        // Stuck after it, even while sending something other than HELLO.
+        let (mut ws, _) = connect_async(&host.url).await.unwrap();
+        let other = message(100, vec![]).to_bytes().to_vec();
+        ws.send(Message::Binary(other)).await.unwrap();
+        closed(ws).await;
+    }
+
+    #[tokio::test]
+    async fn greeted_client_may_stay_silent() {
+        let mut host = host(WebSocketServerConfig {
+            handshake_timeout: Duration::from_millis(100),
+            ..Default::default()
+        })
+        .await;
+        let (mut ws, session) = host.join().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        host.send(session, message(100, vec![1])).await;
+        assert!(matches!(ws.next().await, Some(Ok(Message::Binary(_)))));
+    }
+
+    #[tokio::test]
+    async fn oversized_message_closes_the_connection() {
+        let mut host = host(WebSocketServerConfig {
+            max_message_size: 1000,
+            ..Default::default()
+        })
+        .await;
+        let (mut ws, session) = host.join().await;
+        let _ = ws.send(Message::Binary(vec![0; 2000])).await;
+        closed(ws).await;
+        let end = host.recv().await;
+        assert_eq!(end.session_id, session);
+        assert_eq!(end.envelope.route_id, routes::DISCONNECT);
+    }
+
+    #[tokio::test]
+    async fn connection_limits_refuse_extra_clients() {
+        let capped = WebSocketServerConfig {
+            max_connections: 1,
+            ..Default::default()
+        };
+        let throttled = WebSocketServerConfig {
+            session_rate_limit: Some(SessionRateLimitConfig {
+                max_new_sessions_per_second: 0,
+                burst: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for config in [capped, throttled] {
+            let mut host = host(config).await;
+            let (mut first, session) = host.join().await;
+            assert!(connect_async(&host.url).await.is_err());
+            host.send(session, message(100, vec![1])).await;
+            assert!(matches!(first.next().await, Some(Ok(Message::Binary(_)))));
+        }
     }
 }

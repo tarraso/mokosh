@@ -22,7 +22,7 @@
 //! cargo run --example prediction_demo
 //! ```
 
-use kudel_protocol::SessionId;
+use kudel_protocol::{PlayerId, SessionId};
 use kudel_protocol_derive::GameMessage;
 use kudel_simulation::{
     client_predictor::ClientPredictor, server_simulation::ServerSimulation, Simulation,
@@ -113,7 +113,7 @@ impl Simulation for PhysicsSimulation {
     type Input = MovementInput;
     type State = GameState;
 
-    fn apply_input(&mut self, input: &MovementInput, _delta_time: f32) {
+    fn apply_input(&mut self, _player: PlayerId, input: &MovementInput, _delta_time: f32) {
         // Set velocity based on input direction and speed
         self.velocity = input.direction * input.speed;
     }
@@ -152,15 +152,15 @@ impl Simulation for PhysicsSimulation {
 fn main() {
     println!("\n=== Client-Side Prediction Demo ===\n");
 
+    let session_id = SessionId::new_v4();
+
     // Create client predictor
     let client_sim = PhysicsSimulation::new();
-    let mut client_predictor = ClientPredictor::new(client_sim);
+    let mut client_predictor = ClientPredictor::new(client_sim, session_id);
 
     // Create server simulation
     let server_sim = PhysicsSimulation::new();
     let mut server_simulation = ServerSimulation::new(server_sim);
-
-    let session_id = SessionId::new_v4();
 
     println!("Initial state:");
     println!(

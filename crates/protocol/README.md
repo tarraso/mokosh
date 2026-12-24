@@ -115,6 +115,7 @@ use kudel_protocol::{Hello, messages::routes};
 
 // Client sends HELLO
 let hello = Hello {
+    guest_resume: false,
     protocol_version: 0x0100,
     min_protocol_version: 0x0100,
     codec_id: 1,

@@ -7,6 +7,7 @@
 //! - Input replay from divergence point
 
 use crate::{InputBuffer, Simulation};
+use kudel_protocol::PlayerId;
 
 /// Client-side predictor with automatic reconciliation
 ///
@@ -20,7 +21,7 @@ use crate::{InputBuffer, Simulation};
 /// ```rust
 /// # use kudel_simulation::{Simulation, client_predictor::ClientPredictor};
 /// # use serde::{Serialize, Deserialize};
-/// # use kudel_protocol::GameMessage;
+/// # use kudel_protocol::{GameMessage, PlayerId, SessionId};
 /// # use kudel_protocol_derive::GameMessage;
 /// #
 /// # #[derive(Clone, Serialize, Deserialize, GameMessage)]
@@ -34,13 +35,13 @@ use crate::{InputBuffer, Simulation};
 /// # impl Simulation for GameSim {
 /// #     type Input = Input;
 /// #     type State = GameState;
-/// #     fn apply_input(&mut self, input: &Input, _dt: f32) { self.x += input.dx; }
+/// #     fn apply_input(&mut self, _player: PlayerId, input: &Input, _dt: f32) { self.x += input.dx; }
 /// #     fn step(&mut self, _dt: f32) {}
 /// #     fn snapshot(&self) -> GameState { GameState { x: self.x } }
 /// #     fn restore(&mut self, state: &GameState) { self.x = state.x; }
 /// # }
 /// #
-/// let mut predictor = ClientPredictor::new(GameSim { x: 0.0 });
+/// let mut predictor = ClientPredictor::new(GameSim { x: 0.0 }, PlayerId::from(SessionId::new_v4()));
 ///
 /// // Apply local input (instant feedback, no server round-trip)
 /// predictor.apply_local_input(Input { dx: 1.0 }, 0.016);
@@ -58,6 +59,9 @@ pub struct ClientPredictor<S: Simulation> {
     /// Current predicted simulation state
     simulation: S,
 
+    /// The player controlled by this client
+    player: PlayerId,
+
     /// Buffer of inputs not yet confirmed by server
     pending_inputs: InputBuffer<S::Input>,
 
@@ -74,8 +78,10 @@ impl<S: Simulation> ClientPredictor<S> {
     /// # Arguments
     ///
     /// - `simulation`: Initial simulation state
-    pub fn new(simulation: S) -> Self {
-        Self::with_config(simulation, 60)
+    /// - `player`: The player controlled by this client. Without guest resume it is
+    ///   the session id from `HelloOk`.
+    pub fn new(simulation: S, player: impl Into<PlayerId>) -> Self {
+        Self::with_config(simulation, player, 60)
     }
 
     /// Creates a new client predictor with custom configuration
@@ -83,10 +89,16 @@ impl<S: Simulation> ClientPredictor<S> {
     /// # Arguments
     ///
     /// - `simulation`: Initial simulation state
+    /// - `player`: The player controlled by this client
     /// - `max_pending_inputs`: Maximum number of buffered inputs (default: 60)
-    pub fn with_config(simulation: S, max_pending_inputs: usize) -> Self {
+    pub fn with_config(
+        simulation: S,
+        player: impl Into<PlayerId>,
+        max_pending_inputs: usize,
+    ) -> Self {
         Self {
             simulation,
+            player: player.into(),
             pending_inputs: InputBuffer::new(max_pending_inputs),
             next_sequence: 1,
             last_confirmed_sequence: 0,
@@ -114,7 +126,7 @@ impl<S: Simulation> ClientPredictor<S> {
         self.next_sequence = self.next_sequence.wrapping_add(1);
 
         // Apply input immediately (prediction)
-        self.simulation.apply_input(&input, delta_time);
+        self.simulation.apply_input(self.player, &input, delta_time);
 
         // Buffer input for potential reconciliation
         self.pending_inputs.push(sequence, input, delta_time);
@@ -154,7 +166,7 @@ impl<S: Simulation> ClientPredictor<S> {
     /// ```rust
     /// # use kudel_simulation::{Simulation, client_predictor::ClientPredictor};
     /// # use serde::{Serialize, Deserialize};
-    /// # use kudel_protocol::GameMessage;
+    /// # use kudel_protocol::{GameMessage, PlayerId, SessionId};
     /// # use kudel_protocol_derive::GameMessage;
     /// #
     /// # #[derive(Clone, Serialize, Deserialize, GameMessage)]
@@ -168,13 +180,13 @@ impl<S: Simulation> ClientPredictor<S> {
     /// # impl Simulation for GameSim {
     /// #     type Input = Input;
     /// #     type State = GameState;
-    /// #     fn apply_input(&mut self, input: &Input, _dt: f32) { self.x += input.dx; }
+    /// #     fn apply_input(&mut self, _player: PlayerId, input: &Input, _dt: f32) { self.x += input.dx; }
     /// #     fn step(&mut self, _dt: f32) {}
     /// #     fn snapshot(&self) -> GameState { GameState { x: self.x } }
     /// #     fn restore(&mut self, state: &GameState) { self.x = state.x; }
     /// # }
     /// #
-    /// # let mut predictor = ClientPredictor::new(GameSim { x: 0.0 });
+    /// # let mut predictor = ClientPredictor::new(GameSim { x: 0.0 }, PlayerId::from(SessionId::new_v4()));
     /// # let server_state = GameState { x: 5.0 };
     /// # let confirmed_sequence = 10;
     /// #
@@ -213,7 +225,7 @@ impl<S: Simulation> ClientPredictor<S> {
         // Replay all pending inputs from the confirmed point
         for pending in self.pending_inputs.pending() {
             self.simulation
-                .apply_input(&pending.input, pending.delta_time);
+                .apply_input(self.player, &pending.input, pending.delta_time);
         }
 
         true // Reconciliation performed
@@ -283,6 +295,7 @@ impl<S: Simulation> ClientPredictor<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kudel_protocol::SessionId;
     use kudel_protocol_derive::GameMessage;
     use serde::{Deserialize, Serialize};
 
@@ -306,11 +319,15 @@ mod tests {
         y: f32,
     }
 
+    fn player() -> PlayerId {
+        SessionId::new_v4().into()
+    }
+
     impl Simulation for TestSimulation {
         type Input = TestInput;
         type State = TestState;
 
-        fn apply_input(&mut self, input: &TestInput, _delta_time: f32) {
+        fn apply_input(&mut self, _player: PlayerId, input: &TestInput, _delta_time: f32) {
             self.x += input.dx;
             self.y += input.dy;
         }
@@ -335,7 +352,7 @@ mod tests {
     #[test]
     fn test_apply_local_input() {
         let sim = TestSimulation { x: 0.0, y: 0.0 };
-        let mut predictor = ClientPredictor::new(sim);
+        let mut predictor = ClientPredictor::new(sim, player());
 
         let seq = predictor.apply_local_input(TestInput { dx: 1.0, dy: 2.0 }, 0.016);
 
@@ -348,7 +365,7 @@ mod tests {
     #[test]
     fn test_reconcile_no_divergence() {
         let sim = TestSimulation { x: 0.0, y: 0.0 };
-        let mut predictor = ClientPredictor::new(sim);
+        let mut predictor = ClientPredictor::new(sim, player());
 
         predictor.apply_local_input(TestInput { dx: 1.0, dy: 0.0 }, 0.016);
 
@@ -362,7 +379,7 @@ mod tests {
     #[test]
     fn test_reconcile_with_divergence() {
         let sim = TestSimulation { x: 0.0, y: 0.0 };
-        let mut predictor = ClientPredictor::new(sim);
+        let mut predictor = ClientPredictor::new(sim, player());
 
         // Client predicts x=5.0
         predictor.apply_local_input(TestInput { dx: 5.0, dy: 0.0 }, 0.016);
@@ -382,7 +399,7 @@ mod tests {
     #[test]
     fn test_sequence_numbers() {
         let sim = TestSimulation { x: 0.0, y: 0.0 };
-        let mut predictor = ClientPredictor::new(sim);
+        let mut predictor = ClientPredictor::new(sim, player());
 
         let seq1 = predictor.apply_local_input(TestInput { dx: 1.0, dy: 0.0 }, 0.016);
         let seq2 = predictor.apply_local_input(TestInput { dx: 1.0, dy: 0.0 }, 0.016);

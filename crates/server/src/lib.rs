@@ -6,7 +6,7 @@
 
 pub mod resume;
 pub mod transport;
-use kudel_protocol::{resume::*, PlayerId};
+use kudel_protocol::{open_payload, resume::*, PayloadError, PlayerId};
 use resume::Guests;
 
 use kudel_protocol::{
@@ -672,7 +672,8 @@ where
     ///
     /// * `Ok(Some(GameEvent))` - A game event occurred (connection, message, etc.)
     /// * `Ok(None)` - No event available (would block)
-    /// * `Err(ServerError)` - An error occurred
+    /// * `Err(ServerError)` - The transport is gone and the server cannot continue.
+    ///   Invalid messages are not errors here: they disconnect their sender.
     ///
     /// # Example
     ///
@@ -721,7 +722,10 @@ where
 
             // Priority 2: Process incoming envelope from transport
             Some(session_envelope) = self.incoming_rx.recv() => {
-                self.handle_session_envelope(session_envelope).await?;
+                let session_id = session_envelope.session_id;
+                if let Err(error) = self.handle_session_envelope(session_envelope).await {
+                    self.handle_session_error(session_id, error).await?;
+                }
                 // Check if an event was generated
                 Ok(self.event_rx.try_recv().ok())
             }
@@ -892,6 +896,27 @@ where
 
         tracing::debug!(session = %session_id, timestamp, "Sent PING");
         Ok(())
+    }
+
+    /// Contains an error caused by one session: a peer that sends garbage loses its
+    /// own connection and nothing else. Only a dead transport is returned, because
+    /// no session can continue without it.
+    async fn handle_session_error(
+        &mut self,
+        session_id: SessionId,
+        error: ServerError,
+    ) -> Result<(), ServerError> {
+        if matches!(error, ServerError::ChannelSendError) {
+            return Err(error);
+        }
+        tracing::warn!(session = %session_id, %error, "Disconnecting session after invalid message");
+        self.retire_session(session_id, true);
+        let disconnect = Disconnect {
+            reason: DisconnectReason::ProtocolViolation,
+            message: "Invalid message".to_string(),
+        };
+        self.send_control_message(session_id, routes::DISCONNECT, &disconnect)
+            .await
     }
 
     /// Handles a single session envelope
@@ -1246,7 +1271,7 @@ where
     async fn accept_game_message(
         &mut self,
         session_id: SessionId,
-        envelope: Envelope,
+        mut envelope: Envelope,
     ) -> Result<(), ServerError> {
         // Rate limiting: check if tokens are available
         let session_state = self.sessions.get_mut(&session_id).ok_or_else(|| {
@@ -1329,6 +1354,12 @@ where
             return Ok(());
         }
 
+        // Last, so that only messages that will be delivered cost any CPU time.
+        open_payload(&mut envelope, &self.compressor, &self.encryptor).map_err(|e| match e {
+            PayloadError::Decompression(_) => ServerError::DecompressionError(e.to_string()),
+            _ => ServerError::DecryptionError(e.to_string()),
+        })?;
+
         // Send game message event for application to handle
         tracing::debug!(session = %session_id, route_id = envelope.route_id, "Game message received");
 
@@ -1347,6 +1378,16 @@ where
         session_id: SessionId,
         envelope: Envelope,
     ) -> Result<(), ServerError> {
+        // A repeated HELLO must not announce the same player twice or undo AUTH.
+        if self
+            .sessions
+            .get(&session_id)
+            .is_some_and(|s| s.state != ConnectionState::Connecting)
+        {
+            tracing::debug!(session = %session_id, "Ignoring repeated HELLO");
+            return Ok(());
+        }
+
         // Parse HELLO message using control codec
         let hello: Hello = self
             .control_codec
@@ -2420,6 +2461,104 @@ mod tests {
         let response_envelope = response.unwrap();
         assert_eq!(response_envelope.session_id, session_id);
         assert_eq!(response_envelope.envelope.route_id, routes::HELLO_OK);
+    }
+
+    /// Sends one control message and returns the event `tick()` produced for it.
+    async fn tick_with(
+        server: &mut Server,
+        tx: &mpsc::Sender<SessionEnvelope>,
+        message: SessionEnvelope,
+    ) -> Option<GameEvent> {
+        tx.send(message).await.unwrap();
+        loop {
+            // Skip the periodic tick, which may win the race.
+            let event = server
+                .tick()
+                .await
+                .expect("one session must not stop the server");
+            if event.is_some() || tx.capacity() == tx.max_capacity() {
+                return event;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_control_message_only_disconnects_its_sender() {
+        let mut bad_codec = create_hello_envelope(SessionId::nil());
+        let mut hello: serde_json::Value =
+            serde_json::from_slice(&bad_codec.envelope.payload).unwrap();
+        hello["codec_id"] = 200.into();
+        bad_codec.envelope.payload = serde_json::to_vec(&hello).unwrap().into();
+
+        let garbage = |route| {
+            let mut message = create_hello_envelope(SessionId::nil());
+            message.envelope.route_id = route;
+            message.envelope.payload = Bytes::from_static(b"garbage");
+            message
+        };
+        // (message, whether it comes after a successful handshake)
+        let cases = [
+            (garbage(routes::HELLO), false),
+            (bad_codec, false),
+            (garbage(routes::PING), true),
+            (garbage(routes::PONG), true),
+            (garbage(routes::AUTH_REQUEST), true),
+            (garbage(routes::DISCONNECT), true),
+        ];
+        for (mut message, connected) in cases {
+            let route = message.envelope.route_id;
+            let (mut server, tx, mut outgoing_rx) = create_test_server();
+            let healthy = SessionId::new_v4();
+            tick_with(&mut server, &tx, create_hello_envelope(healthy)).await;
+
+            let bad = SessionId::new_v4();
+            if connected {
+                tick_with(&mut server, &tx, create_hello_envelope(bad)).await;
+            }
+            message.session_id = bad;
+            let event = tick_with(&mut server, &tx, message).await;
+
+            assert_eq!(
+                matches!(event, Some(GameEvent::PlayerDisconnected(id)) if id == bad),
+                connected || route == routes::HELLO,
+                "route {route}"
+            );
+            assert_eq!(server.get_active_sessions(), vec![healthy], "route {route}");
+            let mut last = None;
+            while let Ok(message) = outgoing_rx.try_recv() {
+                last = Some(message);
+            }
+            let last = last.unwrap();
+            assert_eq!(last.session_id, bad);
+            let reason: Disconnect = serde_json::from_slice(&last.envelope.payload).unwrap();
+            assert_eq!(reason.reason, DisconnectReason::ProtocolViolation);
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_hello_is_ignored() {
+        let (mut server, tx, _outgoing_rx) = create_test_server();
+        let session = SessionId::new_v4();
+        let first = tick_with(&mut server, &tx, create_hello_envelope(session)).await;
+        assert!(matches!(first, Some(GameEvent::PlayerConnected(_))));
+        let second = tick_with(&mut server, &tx, create_hello_envelope(session)).await;
+        assert!(second.is_none());
+        assert_eq!(server.client_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn dead_transport_is_still_reported() {
+        let (mut server, tx, outgoing_rx) = create_test_server();
+        drop(outgoing_rx);
+        tx.send(create_hello_envelope(SessionId::new_v4()))
+            .await
+            .unwrap();
+        let error = loop {
+            if let Err(error) = server.tick().await {
+                break error;
+            }
+        };
+        assert!(matches!(error, ServerError::ChannelSendError));
     }
 
     #[tokio::test]

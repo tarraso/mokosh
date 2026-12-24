@@ -149,6 +149,7 @@ async fn spawn_raw_udp_harness(
 
     let transport_task = tokio::spawn(async move {
         let _ = UdpServer::new(server_addr)
+            .require_encryption(false)
             .with_session_rate_limit(udp_config)
             .run(t_in_tx, t_out_rx, Some(ready_tx))
             .await;
@@ -303,7 +304,7 @@ async fn udp_reliable_ordered_end_to_end() {
     let (t_out_tx, t_out_rx) = mpsc::channel(256);
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
 
-    let server_transport = UdpServer::new(server_addr);
+    let server_transport = UdpServer::new(server_addr).require_encryption(false);
     let transport_task = tokio::spawn(async move {
         let _ = server_transport
             .run(t_in_tx, t_out_rx, Some(ready_tx))
@@ -369,9 +370,11 @@ async fn udp_reliable_ordered_end_to_end() {
 
     // Reliability now lives in the transport decorator: wrap the unreliable
     // UdpClient in ReliableLink (the Client event loop is reliability-agnostic).
-    let client_transport =
-        ReliableLink::new(UdpClient::new(server_addr.to_string()), fast_reliability())
-            .with_tick(Duration::from_millis(10));
+    let client_transport = ReliableLink::new(
+        UdpClient::new(server_addr.to_string()).require_encryption(false),
+        fast_reliability(),
+    )
+    .with_tick(Duration::from_millis(10));
     let client_transport_task = tokio::spawn(async move {
         let _ = client_transport.run(cli_in_tx, cli_out_rx).await;
     });
@@ -567,7 +570,7 @@ async fn udp_client_handle_reliable_to_server() {
     let (t_out_tx, t_out_rx) = mpsc::channel(256);
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
 
-    let server_transport = UdpServer::new(server_addr);
+    let server_transport = UdpServer::new(server_addr).require_encryption(false);
     let transport_task = tokio::spawn(async move {
         let _ = server_transport
             .run(t_in_tx, t_out_rx, Some(ready_tx))
@@ -621,9 +624,11 @@ async fn udp_client_handle_reliable_to_server() {
 
     // Reliability now lives in the transport decorator: wrap the unreliable
     // UdpClient in ReliableLink (the Client event loop is reliability-agnostic).
-    let client_transport =
-        ReliableLink::new(UdpClient::new(server_addr.to_string()), fast_reliability())
-            .with_tick(Duration::from_millis(10));
+    let client_transport = ReliableLink::new(
+        UdpClient::new(server_addr.to_string()).require_encryption(false),
+        fast_reliability(),
+    )
+    .with_tick(Duration::from_millis(10));
     let client_transport_task = tokio::spawn(async move {
         let _ = client_transport.run(cli_in_tx, cli_out_rx).await;
     });

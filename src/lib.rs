@@ -24,3 +24,8 @@ pub use kudel_server as server;
 
 #[cfg(feature = "kudel-simulation")]
 pub use kudel_simulation as simulation;
+
+/// Compiles the code in the README.
+#[cfg(all(doctest, feature = "native"))]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
