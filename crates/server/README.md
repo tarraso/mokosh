@@ -59,7 +59,8 @@ An error from `tick()` means that the transport is gone.
 ## Before you expose a server
 
 - Anyone who can reach the port can connect. A UDP key is shared by all players, and QUIC proves the server's identity, not the player's.
-- `PlayerConnected` arrives before authentication. With `auth_required`, game messages are ignored until the player is authorized.
+- With `auth_required`, `PlayerConnected` arrives after the login. Until then the player's game messages are ignored, and sending to the player returns `ServerError::NotJoined`.
+- A client that never logs in keeps its slot while it answers PING.
 - The WebSocket transport has no TLS. Put it behind a TLS proxy for browser clients.
 - Control messages such as PING are not rate limited.
 
