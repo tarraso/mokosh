@@ -401,7 +401,8 @@ where
                     let _ = self.event_tx.send(GameEvent::GuestSuspended(id));
                 }
             }
-        } else {
+        } else if state.state != ConnectionState::Connecting {
+            // The game never heard of a client that did not finish the handshake.
             let _ = self
                 .event_tx
                 .send(GameEvent::PlayerDisconnected(session_id));
@@ -1447,10 +1448,7 @@ where
                 ),
                 expected_schema_hash: 0,
             };
-            self.send_control_message(session_id, routes::HELLO_ERROR, &hello_error)
-                .await?;
-            self.retire_session(session_id, true);
-            return Ok(());
+            return self.reject_hello(session_id, &hello_error).await;
         }
 
         // Get session state and update game codec
@@ -1503,10 +1501,7 @@ where
                         expected_schema_hash: server_schema_hash,
                     };
 
-                    self.send_control_message(session_id, routes::HELLO_ERROR, &hello_error)
-                        .await?;
-
-                    return Ok(());
+                    return self.reject_hello(session_id, &hello_error).await;
                 }
 
                 tracing::debug!(
@@ -1561,14 +1556,29 @@ where
                     expected_schema_hash: 0, // Not relevant for version mismatch
                 };
 
-                self.send_control_message(session_id, routes::HELLO_ERROR, &hello_error)
-                    .await?;
-
-                // Stay in Connecting state (will disconnect)
+                return self.reject_hello(session_id, &hello_error).await;
             }
         }
 
         Ok(())
+    }
+
+    /// Tells a client why it cannot join and frees its slot at once. Waiting for
+    /// the HELLO timeout would keep a small server full of outdated clients.
+    async fn reject_hello(
+        &mut self,
+        session_id: SessionId,
+        error: &HelloError,
+    ) -> Result<(), ServerError> {
+        self.retire_session(session_id, true);
+        self.send_control_message(session_id, routes::HELLO_ERROR, error)
+            .await?;
+        let disconnect = Disconnect {
+            reason: DisconnectReason::ProtocolError,
+            message: "Handshake rejected".to_string(),
+        };
+        self.send_control_message(session_id, routes::DISCONNECT, &disconnect)
+            .await
     }
 
     /// Handles AUTH_REQUEST message from client
@@ -2520,7 +2530,7 @@ mod tests {
 
             assert_eq!(
                 matches!(event, Some(GameEvent::PlayerDisconnected(id)) if id == bad),
-                connected || route == routes::HELLO,
+                connected,
                 "route {route}"
             );
             assert_eq!(server.get_active_sessions(), vec![healthy], "route {route}");
@@ -2533,6 +2543,48 @@ mod tests {
             let reason: Disconnect = serde_json::from_slice(&last.envelope.payload).unwrap();
             assert_eq!(reason.reason, DisconnectReason::ProtocolViolation);
         }
+    }
+
+    #[tokio::test]
+    async fn rejected_hello_frees_its_slot() {
+        let old_version = |hello: &mut Hello| {
+            hello.protocol_version = 0x0100;
+            hello.min_protocol_version = 0x0100;
+        };
+        let other_schema = |hello: &mut Hello| hello.schema_hash = 1;
+        let edits: [(&dyn Fn(&mut Hello), ErrorReason); 2] = [
+            (&old_version, ErrorReason::VersionMismatch),
+            (&other_schema, ErrorReason::SchemaMismatch),
+        ];
+        for (edit, reason) in edits {
+            let (mut server, tx, mut outgoing_rx) = create_test_server();
+            let mut registry = MessageRegistry::new();
+            registry.register::<SchemaProbe>();
+            server.message_registry = Some(registry);
+
+            let session = SessionId::new_v4();
+            let mut message = create_hello_envelope(session);
+            let codec = CodecType::from_id(1).unwrap();
+            let mut hello: Hello = codec.decode(&message.envelope.payload).unwrap();
+            edit(&mut hello);
+            message.envelope.payload = codec.encode(&hello).unwrap();
+            assert!(tick_with(&mut server, &tx, message).await.is_none());
+
+            assert_eq!(server.client_count(), 0, "{reason:?} must free the slot");
+            let error = outgoing_rx.try_recv().unwrap();
+            assert_eq!(error.envelope.route_id, routes::HELLO_ERROR);
+            let error: HelloError = codec.decode(&error.envelope.payload).unwrap();
+            assert_eq!(error.reason, reason);
+            let last = outgoing_rx.try_recv().unwrap();
+            assert_eq!(last.envelope.route_id, routes::DISCONNECT);
+        }
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct SchemaProbe;
+    impl kudel_protocol::GameMessage for SchemaProbe {
+        const ROUTE_ID: u16 = 100;
+        const SCHEMA_HASH: u64 = 42;
     }
 
     #[tokio::test]
@@ -2680,10 +2732,7 @@ mod tests {
 
         // Session should be removed due to HELLO timeout
         assert_eq!(server.client_count(), 0);
-        assert!(matches!(
-            event,
-            Some(GameEvent::PlayerDisconnected(sid)) if sid == session_id
-        ));
+        assert!(event.is_none(), "the player never joined: {event:?}");
 
         // Timeout cleanup must flow down to transport/reliability layers.
         let session_envelope = outgoing_rx.try_recv().expect("timeout DISCONNECT");
