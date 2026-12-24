@@ -74,7 +74,7 @@ pub enum GameEvent {
 /// - Security state (replay protection, rate limiting)
 #[derive(Debug)]
 struct SessionState {
-    protected_udp: bool,
+    protected: bool,
     guest_resume: bool,
     ordinal: u64,
     /// Current connection state for this client
@@ -115,7 +115,7 @@ impl SessionState {
     fn new(game_codec: CodecType, rate_limit_burst: u32) -> Self {
         let now = Instant::now();
         Self {
-            protected_udp: false,
+            protected: false,
             guest_resume: false,
             ordinal: 0,
             state: ConnectionState::Connecting,
@@ -477,7 +477,7 @@ where
     ) -> Result<(), ServerError> {
         let state = &self.sessions[&session];
         if !state.guest_resume
-            || !state.protected_udp
+            || !state.protected
             || !state.state.is_connected()
             || self.config.reliability.is_none()
         {
@@ -947,7 +947,7 @@ where
         }
 
         if let Some(state) = self.sessions.get_mut(&session_id) {
-            state.protected_udp |= session_envelope.protected_udp;
+            state.protected |= session_envelope.protected;
             if state.ordinal == 0 {
                 self.next_ordinal += 1;
                 state.ordinal = self.next_ordinal;

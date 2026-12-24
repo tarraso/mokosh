@@ -272,7 +272,7 @@ fn ack_envelope(codec: CodecType, ack: &Ack) -> Envelope {
     control_envelope(codec, routes::ACK, payload)
 }
 
-fn dropped_envelope(codec: CodecType, seq: u64, route_id: u16) -> Envelope {
+pub(crate) fn dropped_envelope(codec: CodecType, seq: u64, route_id: u16) -> Envelope {
     let payload = codec
         .encode(&MessageDropped { seq, route_id })
         .unwrap_or_default();

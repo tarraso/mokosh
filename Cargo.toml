@@ -24,6 +24,7 @@ default = ["native"]
 native = ["mokosh-protocol/native", "mokosh-client/native", "mokosh-server", "mokosh-simulation", "tokio-tungstenite", "tokio/rt", "tokio/rt-multi-thread"]
 compression = ["mokosh-protocol/compression"]
 wasm = ["mokosh-client/wasm"]
+quic = ["native", "mokosh-protocol/quic", "mokosh-client/quic", "mokosh-server/quic"]
 
 [dependencies]
 mokosh-protocol = { path = "crates/protocol", default-features = false }
@@ -111,6 +112,16 @@ path = "examples/platformer/client_udp.rs"
 required-features = ["native"]
 
 [[example]]
+name = "platformer_server_quic"
+path = "examples/platformer/server_quic.rs"
+required-features = ["quic"]
+
+[[example]]
+name = "platformer_client_quic"
+path = "examples/platformer/client_quic.rs"
+required-features = ["quic"]
+
+[[example]]
 name = "bevy_platformer_server"
 path = "examples/platformer_bevy/server.rs"
 required-features = ["native"]
@@ -129,6 +140,11 @@ required-features = ["native"]
 name = "bevy_platformer_client_udp"
 path = "examples/platformer_bevy/client_udp.rs"
 required-features = ["native"]
+
+[[example]]
+name = "bevy_platformer_client_quic"
+path = "examples/platformer_bevy/client_quic.rs"
+required-features = ["quic"]
 
 [[example]]
 name = "bevy_platformer_client_wasm"
@@ -160,6 +176,11 @@ required-features = ["native"]
 name = "simulation_test"
 path = "tests/simulation_test.rs"
 required-features = ["native"]
+
+[[test]]
+name = "quic_test"
+path = "tests/quic_test.rs"
+required-features = ["quic"]
 
 [[test]]
 name = "udp_reliability_test"
@@ -208,3 +229,9 @@ zstd = "0.13"
 lz4 = "1.24"
 chacha20poly1305 = "0.10"
 blake3 = "1.8"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+# Matches the version quinn uses; needed to name types quinn does not re-export.
+quinn-proto = { version = "0.11", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+rcgen = { version = "0.13", default-features = false, features = ["ring"] }
+sha2 = "0.10"

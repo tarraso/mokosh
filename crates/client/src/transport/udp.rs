@@ -100,7 +100,7 @@ impl UdpClient {
 
 #[async_trait]
 impl Transport for UdpClient {
-    fn protected_udp(&self) -> bool {
+    fn protected(&self) -> bool {
         self.psk.is_some()
     }
     type Error = UdpClientError;

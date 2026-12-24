@@ -6,6 +6,10 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+default = []
+quic = ["mokosh-protocol/quic", "quinn"]
+
 [dependencies]
 mokosh-protocol = { path = "../protocol" }
 mokosh-client = { path = "../client" }
@@ -17,5 +21,6 @@ futures = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
+quinn = { workspace = true, optional = true }
 blake3.workspace = true
 getrandom.workspace = true

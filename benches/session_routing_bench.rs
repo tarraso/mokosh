@@ -74,7 +74,7 @@ fn bench_session_routing(c: &mut Criterion) {
                 incoming
                     .send(SessionEnvelope {
                         session_id: target,
-                        protected_udp: true,
+                        protected: true,
                         envelope: Envelope::new_simple(
                             CURRENT_PROTOCOL_VERSION,
                             1,

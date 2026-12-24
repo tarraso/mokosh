@@ -9,6 +9,7 @@ authors.workspace = true
 [features]
 default = ["native"]
 native = ["mokosh-protocol/native", "tokio", "tokio-tungstenite", "tokio/net", "tokio/rt-multi-thread", "tokio/macros", "tokio/sync", "tokio/time"]
+quic = ["native", "mokosh-protocol/quic", "quinn"]
 wasm = ["wasm-bindgen", "web-sys", "js-sys", "wasm-bindgen-futures"]
 
 [dependencies]
@@ -24,6 +25,7 @@ instant = { version = "0.1", features = ["wasm-bindgen"] }
 # Native-only dependencies
 tokio = { workspace = true, default-features = false, optional = true }
 tokio-tungstenite = { workspace = true, optional = true }
+quinn = { workspace = true, optional = true }
 
 # Futures (for both native and WASM, but required for WASM)
 futures = { workspace = true }
