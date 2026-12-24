@@ -50,8 +50,11 @@ pub enum GameEvent {
         session_id: SessionId,
     },
     GuestEnded(PlayerId),
+    /// A player joined: game messages may be sent. With
+    /// [`ServerConfig::auth_required`] this comes after a successful login.
     PlayerConnected(SessionId),
 
+    /// A player announced by [`PlayerConnected`](Self::PlayerConnected) left.
     PlayerDisconnected(SessionId),
 
     GameMessage {
@@ -214,7 +217,8 @@ pub struct ServerConfig {
     /// Burst capacity for rate limiting (max accumulated tokens)
     pub rate_limit_burst: u32,
 
-    /// How long an [`AuthProvider`] may take. After that the player is rejected,
+    /// How long an [`AuthProvider`] may take. The client waits a little longer by
+    /// default, see `ClientConfig::auth_timeout`. After that the player is rejected,
     /// so a provider that hangs cannot keep a slot.
     pub auth_timeout: Duration,
 }
@@ -527,6 +531,15 @@ where
         Ok(())
     }
 
+    /// Whether the player has joined the game. Optional login does not interrupt it.
+    fn can_exchange_game_messages(&self, session: &SessionState) -> bool {
+        match session.state {
+            ConnectionState::Authorized => true,
+            ConnectionState::Connected | ConnectionState::AuthPending => !self.config.auth_required,
+            _ => false,
+        }
+    }
+
     /// Forgets a session and tells the game. The connection itself is not touched.
     fn retire_session(&mut self, session_id: SessionId, final_exit: bool) {
         let Some(state) = self.sessions.remove(&session_id) else {
@@ -543,8 +556,8 @@ where
                     let _ = self.event_tx.send(GameEvent::GuestSuspended(id));
                 }
             }
-        } else if state.state != ConnectionState::Connecting {
-            // The game never heard of a client that did not finish the handshake.
+        } else if self.can_exchange_game_messages(&state) {
+            // The game never heard of the others.
             let _ = self
                 .event_tx
                 .send(GameEvent::PlayerDisconnected(session_id));
@@ -616,7 +629,7 @@ where
         self.close_session(
             session,
             DisconnectReason::ProtocolError,
-            "Guest resume rejected".into(),
+            format!("Guest resume rejected: {error:?}"),
             false,
         );
         Ok(())
@@ -967,7 +980,7 @@ where
         let sessions: Vec<SessionId> = self
             .sessions
             .iter()
-            .filter(|(_, state)| state.state.is_connected() || state.state.is_authorized())
+            .filter(|(_, state)| self.can_exchange_game_messages(state))
             .map(|(id, _)| *id)
             .collect();
 
@@ -1365,24 +1378,12 @@ where
             ServerError::InvalidMessage(format!("Session not found: {}", session_id))
         })?;
 
-        // Game messages require authentication if auth_required is true
-        if self.config.auth_required && !session_state.state.is_authorized() {
+        if !self.can_exchange_game_messages(session_state) {
             tracing::debug!(
                 session = %session_id,
                 route_id = envelope.route_id,
                 state = ?session_state.state,
-                "Rejecting game message: authentication required"
-            );
-            return Ok(());
-        }
-
-        // Game messages are only allowed in Connected or Authorized state
-        if !session_state.state.is_connected() && !session_state.state.is_authorized() {
-            tracing::debug!(
-                session = %session_id,
-                route_id = envelope.route_id,
-                state = ?session_state.state,
-                "Rejecting game message in invalid state"
+                "Rejecting game message: the player has not joined yet"
             );
             return Ok(());
         }
@@ -1607,7 +1608,7 @@ where
                 tracing::info!(session = %session_id, "Connection established");
 
                 // Notify application of new player connection
-                if !hello.guest_resume {
+                if !hello.guest_resume && !self.config.auth_required {
                     let _ = self.event_tx.send(GameEvent::PlayerConnected(session_id));
                 }
             }
@@ -1681,8 +1682,12 @@ where
                 session_id: None,
                 error_message: Some("Authentication not supported".to_string()),
             };
-            self.send_control_message(session_id, routes::AUTH_RESPONSE, &auth_response)?;
-            return Ok(());
+            // The connection stays open, so the answer can be resent until it arrives.
+            return self.send_reliable_control_message(
+                session_id,
+                routes::AUTH_RESPONSE,
+                &auth_response,
+            );
         };
 
         // Transition to AuthPending state for this session
@@ -1723,6 +1728,25 @@ where
             let _ = results.send((session_id, result));
         });
         session_state.auth = Some(AuthTask(task.abort_handle()));
+        Ok(())
+    }
+
+    /// Rejects a login and closes the connection. DISCONNECT repeats the reason:
+    /// either message can get lost, and nothing is resent after closing.
+    fn refuse_auth(&mut self, session_id: SessionId, reason: String) -> Result<(), ServerError> {
+        tracing::warn!(session = %session_id, %reason, "Authentication failed");
+        let auth_response = AuthResponse {
+            success: false,
+            session_id: None,
+            error_message: Some(reason.clone()),
+        };
+        self.send_control_message(session_id, routes::AUTH_RESPONSE, &auth_response)?;
+        self.close_session(
+            session_id,
+            DisconnectReason::AuthenticationFailed,
+            reason,
+            true,
+        );
         Ok(())
     }
 
@@ -1774,51 +1798,16 @@ where
                             .state
                             .transition_to(ConnectionState::Authorized)
                             .map_err(|e| ServerError::InvalidStateTransition(e.to_string()))?;
+                        if self.config.auth_required {
+                            let _ = self.event_tx.send(GameEvent::PlayerConnected(session_id));
+                        }
                     }
                     AuthResult::Failure { error_message } => {
-                        tracing::warn!(session = %session_id, error = %error_message, "Authentication failed");
-
-                        // Send failure response
-                        let auth_response = AuthResponse {
-                            success: false,
-                            session_id: None,
-                            error_message: Some(error_message),
-                        };
-                        self.send_control_message(
-                            session_id,
-                            routes::AUTH_RESPONSE,
-                            &auth_response,
-                        )?;
-
-                        self.close_session(
-                            session_id,
-                            DisconnectReason::AuthenticationFailed,
-                            "Authentication failed".to_string(),
-                            true,
-                        );
-                        tracing::info!(session = %session_id, "Session removed after auth failure");
+                        self.refuse_auth(session_id, error_message)?;
                     }
                 }
             }
-            Err(e) => {
-                tracing::error!(session = %session_id, error = %e, "Auth provider error");
-
-                // Send failure response
-                let auth_response = AuthResponse {
-                    success: false,
-                    session_id: None,
-                    error_message: Some(format!("Authentication error: {}", e)),
-                };
-                self.send_control_message(session_id, routes::AUTH_RESPONSE, &auth_response)?;
-
-                self.close_session(
-                    session_id,
-                    DisconnectReason::AuthenticationFailed,
-                    "Authentication error".to_string(),
-                    true,
-                );
-                tracing::info!(session = %session_id, "Session removed after auth error");
-            }
+            Err(e) => self.refuse_auth(session_id, format!("Authentication error: {e}"))?,
         }
 
         Ok(())
@@ -1992,9 +1981,14 @@ where
     ///
     /// The mode is encoded into the envelope flags. For reliable modes, when the
     /// connection has reliability, the message is tracked for retransmission
-    /// until acknowledged. [`ReliabilityMode::Reliable`] gives up once `ttl` elapses
-    /// (then [`GameEvent::MessageDropped`]); other modes ignore `ttl`. QUIC has its
-    /// own limit, `QuicConfig::reliable_ttl`.
+    /// until acknowledged. [`ReliabilityMode::Reliable`] gives up (then
+    /// [`GameEvent::MessageDropped`]) once `ttl` elapses or
+    /// [`max_retries`](kudel_protocol::ReliabilityConfig::max_retries) is used up,
+    /// whichever comes first; other modes ignore both. QUIC has its own limit,
+    /// `QuicConfig::reliable_ttl`.
+    ///
+    /// # Errors
+    /// [`ServerError::NotJoined`] before [`GameEvent::PlayerConnected`].
     pub async fn send_message_with<T: kudel_protocol::GameMessage>(
         &mut self,
         session_id: SessionId,
@@ -2023,9 +2017,12 @@ where
         }
 
         // Get session state for codec and sequencing
-        let session_state = self.sessions.get_mut(&session_id).ok_or_else(|| {
+        let session_state = self.sessions.get(&session_id).ok_or_else(|| {
             ServerError::InvalidMessage(format!("Session not found: {}", session_id))
         })?;
+        if !self.can_exchange_game_messages(session_state) {
+            return Err(ServerError::NotJoined(session_id));
+        }
 
         // Serialize message using this session's game codec
         let payload_bytes = session_state.game_codec.encode(&message).map_err(|e| {
@@ -2119,7 +2116,7 @@ where
         let sessions: Vec<SessionId> = self
             .sessions
             .iter()
-            .filter(|(_, state)| state.state.is_connected() || state.state.is_authorized())
+            .filter(|(_, state)| self.can_exchange_game_messages(state))
             .map(|(id, _)| *id)
             .collect();
         for session_id in sessions {
@@ -2180,6 +2177,10 @@ pub enum ServerError {
 
     #[error("Invalid message: {0}")]
     InvalidMessage(String),
+
+    /// The player has not finished connecting or, if required, logging in.
+    #[error("Player {0} has not joined yet")]
+    NotJoined(SessionId),
 
     #[error("Invalid state transition: {0}")]
     InvalidStateTransition(String),
@@ -2638,19 +2639,144 @@ mod tests {
         tick_with(&mut server, &tx, request).await;
 
         let other = SessionId::new_v4();
-        let event = tick_with(&mut server, &tx, create_hello_envelope(other)).await;
-        assert!(matches!(event, Some(GameEvent::PlayerConnected(id)) if id == other));
+        tick_with(&mut server, &tx, create_hello_envelope(other)).await;
+        assert!(server.sessions[&other].state.is_connected());
 
         while rx.0.try_recv().is_ok() {}
         answer.notify_one();
         while server.client_count() == 2 {
             server.tick().await.unwrap();
         }
-        let routes_sent: Vec<_> = [rx.try_recv().unwrap(), rx.try_recv().unwrap()]
-            .map(|message| message.envelope.route_id)
-            .into();
-        assert_eq!(routes_sent, [routes::AUTH_RESPONSE, routes::DISCONNECT]);
+        let answer = rx.try_recv().unwrap().envelope;
+        assert_eq!(answer.route_id, routes::AUTH_RESPONSE);
+        // Either of the two can get lost, so both have the reason.
+        let end = rx.try_recv().unwrap().envelope;
+        assert_eq!(end.route_id, routes::DISCONNECT);
+        let end: Disconnect = serde_json::from_slice(&end.payload).unwrap();
+        assert_eq!(end.reason, DisconnectReason::AuthenticationFailed);
+        assert_eq!(end.message, "no");
         assert!(matches!(rx.0.try_recv(), Ok(TransportCommand::Close(id)) if id == slow));
+    }
+
+    fn auth_request(session: SessionId) -> SessionEnvelope {
+        let body = AuthRequest {
+            method: "mock".into(),
+            credentials: vec![],
+        };
+        let mut request = create_hello_envelope(session);
+        request.envelope.route_id = routes::AUTH_REQUEST;
+        request.envelope.payload = serde_json::to_vec(&body).unwrap().into();
+        request
+    }
+
+    fn game_message(session: SessionId) -> SessionEnvelope {
+        let mut message = create_hello_envelope(session);
+        message.envelope.route_id = 100;
+        message.envelope.msg_id = 1;
+        message
+    }
+
+    #[derive(Clone, serde::Serialize, serde::Deserialize)]
+    struct Hi;
+
+    impl kudel_protocol::GameMessage for Hi {
+        const ROUTE_ID: u16 = 100;
+        const SCHEMA_HASH: u64 = 1;
+    }
+
+    /// Game messages the server has sent so far.
+    fn game_messages_sent(rx: &mut Commands) -> usize {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|m| m.envelope.route_id == 100)
+            .count()
+    }
+
+    #[tokio::test]
+    async fn player_joins_only_after_a_required_login() {
+        use kudel_protocol::auth::MockAuthProvider;
+        let (mut server, tx, mut rx) = create_test_server();
+        server.auth_provider = Some(Arc::new(MockAuthProvider));
+        server.config.auth_required = true;
+        let ttl = Duration::from_secs(1);
+
+        let session = SessionId::new_v4();
+        let event = tick_with(&mut server, &tx, create_hello_envelope(session)).await;
+        assert!(event.is_none(), "{event:?}");
+        let event = tick_with(&mut server, &tx, game_message(session)).await;
+        assert!(event.is_none(), "{event:?}");
+        server.broadcast(Hi).await.unwrap();
+        let mode = ReliabilityMode::Reliable;
+        server.broadcast_with(Hi, mode, ttl).await.unwrap();
+        for sent in [
+            server.send_message(session, Hi).await,
+            server.send_reliable(session, Hi).await,
+            server.send_unreliable(session, Hi).await,
+            server.send_message_with(session, Hi, mode, ttl).await,
+        ] {
+            assert!(matches!(sent, Err(ServerError::NotJoined(id)) if id == session));
+        }
+        assert_eq!(game_messages_sent(&mut rx), 0);
+
+        tx.send(auth_request(session)).await.unwrap();
+        let event = loop {
+            if let Some(event) = server.tick().await.unwrap() {
+                break event;
+            }
+        };
+        assert!(matches!(event, GameEvent::PlayerConnected(id) if id == session));
+        server.broadcast(Hi).await.unwrap();
+        server.send_message(session, Hi).await.unwrap();
+        assert_eq!(game_messages_sent(&mut rx), 2);
+        let event = tick_with(&mut server, &tx, create_disconnect_envelope(session)).await;
+        assert!(matches!(event, Some(GameEvent::PlayerDisconnected(id)) if id == session));
+
+        // Someone who leaves without logging in was never there for the game.
+        let stranger = SessionId::new_v4();
+        tick_with(&mut server, &tx, create_hello_envelope(stranger)).await;
+        let event = tick_with(&mut server, &tx, create_disconnect_envelope(stranger)).await;
+        assert!(event.is_none(), "{event:?}");
+        assert_eq!(server.client_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn optional_login_does_not_interrupt_the_game() {
+        let (mut server, tx, mut rx) = create_test_server();
+        server.auth_provider = Some(Arc::new(HangingAuth(Arc::new(()))));
+        let session = SessionId::new_v4();
+        let event = tick_with(&mut server, &tx, create_hello_envelope(session)).await;
+        assert!(matches!(event, Some(GameEvent::PlayerConnected(_))));
+        tick_with(&mut server, &tx, auth_request(session)).await;
+        assert_eq!(
+            server.sessions[&session].state,
+            ConnectionState::AuthPending
+        );
+
+        let event = tick_with(&mut server, &tx, game_message(session)).await;
+        assert!(matches!(event, Some(GameEvent::GameMessage { .. })));
+        server.broadcast(Hi).await.unwrap();
+        server.send_message(session, Hi).await.unwrap();
+        assert_eq!(game_messages_sent(&mut rx), 2);
+        let event = tick_with(&mut server, &tx, create_disconnect_envelope(session)).await;
+        assert!(matches!(event, Some(GameEvent::PlayerDisconnected(_))));
+    }
+
+    /// Without a provider the connection stays open, so the answer must not get lost.
+    #[tokio::test]
+    async fn unsupported_login_is_answered_reliably() {
+        let (mut server, tx, mut rx) = create_test_server();
+        let session = SessionId::new_v4();
+        tx.open(session, PeerIdentity::Anonymous).await;
+        server.turn().await.unwrap();
+        tick_with(&mut server, &tx, create_hello_envelope(session)).await;
+        server.sessions.get_mut(&session).unwrap().reliability = ReliabilitySupport::On;
+        while rx.try_recv().is_ok() {}
+        tick_with(&mut server, &tx, auth_request(session)).await;
+        let answer = rx.try_recv().unwrap().envelope;
+        assert_eq!(answer.route_id, routes::AUTH_RESPONSE);
+        assert_eq!(
+            ReliabilityMode::from_flags(answer.flags),
+            ReliabilityMode::ReliableOrdered
+        );
     }
 
     /// Never answers. The counter shows how many calls are still running.

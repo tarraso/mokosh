@@ -36,4 +36,24 @@ pub mod time {
     pub use tokio::time::*;
 }
 
-// WASM doesn't have tokio::time, so we don't provide a time module for WASM
+/// Browser timers: tokio has none for WASM.
+#[cfg(feature = "wasm")]
+pub mod time {
+    use std::time::Duration;
+    use wasm_bindgen::prelude::*;
+
+    #[wasm_bindgen]
+    extern "C" {
+        /// The global function, so that it works in web workers, too.
+        #[wasm_bindgen(js_name = setTimeout)]
+        fn set_timeout(callback: &js_sys::Function, millis: i32) -> JsValue;
+    }
+
+    pub async fn sleep(duration: Duration) {
+        let millis = i32::try_from(duration.as_millis()).unwrap_or(i32::MAX);
+        let fired = js_sys::Promise::new(&mut |resolve, _| {
+            set_timeout(&resolve, millis);
+        });
+        let _ = wasm_bindgen_futures::JsFuture::from(fired).await;
+    }
+}

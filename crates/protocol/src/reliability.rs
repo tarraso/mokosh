@@ -134,7 +134,8 @@ pub struct ReliabilityConfig {
     pub max_rto: Duration,
     /// Multiplier applied to RTO on each retransmission (exponential backoff).
     pub backoff_factor: f32,
-    /// Hard cap on retransmissions regardless of TTL.
+    /// Hard cap on retransmissions regardless of TTL. The default is reached after
+    /// 11 to 13 seconds; raise it for messages that must live longer.
     pub max_retries: u32,
     /// Default per-message TTL when the caller doesn't specify one.
     pub default_ttl: Duration,
