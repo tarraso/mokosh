@@ -52,6 +52,11 @@ pub mod routes {
     /// (`GameEvent::MessageDropped` / client `dropped_tx`). Never sent on the wire.
     pub const MESSAGE_DROPPED: u16 = 41;
 
+    /// SKIP (bidirectional): the sender gave up on the reliable game message whose
+    /// sequence number is in `msg_id`. Has no payload, is acknowledged like the
+    /// message itself and never reaches the event loop.
+    pub const SKIP: u16 = 44;
+
     /// UDP transport challenge used to validate a peer's return path before
     /// allocating a session. Handled below the protocol event loops.
     pub const UDP_ADDRESS_CHALLENGE: u16 = 42;

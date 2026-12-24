@@ -150,9 +150,6 @@ impl SessionState {
     }
 }
 
-/// TTL of messages sent without an explicit one.
-const DEFAULT_TTL: Duration = Duration::from_secs(10);
-
 /// Bound on [`Server::backlog`].
 const MAX_BACKLOG: usize = 4096;
 
@@ -2000,21 +1997,33 @@ where
         } else {
             ReliabilityMode::Reliable
         };
-        let ttl = DEFAULT_TTL;
-        self.send_message_with(session_id, message, mode, ttl).await
+        self.send_game(session_id, message, mode, None).await
     }
 
     /// Sends a game message with an explicit reliability mode and TTL.
     ///
     /// The mode is encoded into the envelope flags. For reliable modes, when the
     /// connection has reliability, the message is tracked for retransmission
-    /// until acknowledged or until `ttl` elapses (then [`GameEvent::MessageDropped`]).
+    /// until acknowledged. [`ReliabilityMode::Reliable`] gives up once `ttl` elapses
+    /// (then [`GameEvent::MessageDropped`]); other modes ignore `ttl`. QUIC has its
+    /// own limit, `QuicConfig::reliable_ttl`.
     pub async fn send_message_with<T: kudel_protocol::GameMessage>(
         &mut self,
         session_id: SessionId,
         message: T,
         mode: ReliabilityMode,
         ttl: Duration,
+    ) -> Result<(), ServerError> {
+        self.send_game(session_id, message, mode, Some(ttl)).await
+    }
+
+    /// `ttl: None` leaves the choice to the reliability layer's configuration.
+    async fn send_game<T: kudel_protocol::GameMessage>(
+        &mut self,
+        session_id: SessionId,
+        message: T,
+        mode: ReliabilityMode,
+        ttl: Option<Duration>,
     ) -> Result<(), ServerError> {
         if self
             .sessions
@@ -2024,7 +2033,6 @@ where
         {
             return Ok(());
         }
-        let _ = ttl; // TTL is applied by the reliability link (per-mode default).
 
         // Get session state for codec and sequencing
         let session_state = self.sessions.get_mut(&session_id).ok_or_else(|| {
@@ -2062,7 +2070,7 @@ where
         let msg_id = session_state.msg_id_counter;
         session_state.msg_id_counter = session_state.msg_id_counter.wrapping_add(1);
 
-        let envelope = Envelope::new_simple(
+        let mut envelope = Envelope::new_simple(
             CURRENT_PROTOCOL_VERSION,
             codec_id,
             T::SCHEMA_HASH, // Automatic from GameMessage trait
@@ -2071,6 +2079,7 @@ where
             flags, // Include COMPRESSED and ENCRYPTED flags if applied
             payload_bytes,
         );
+        envelope.ttl = ttl;
 
         self.outbox
             .push_back(TransportCommand::Send(SessionEnvelope::new(
@@ -2098,8 +2107,7 @@ where
         session_id: SessionId,
         message: T,
     ) -> Result<(), ServerError> {
-        let ttl = DEFAULT_TTL;
-        self.send_message_with(session_id, message, ReliabilityMode::ReliableOrdered, ttl)
+        self.send_game(session_id, message, ReliabilityMode::ReliableOrdered, None)
             .await
     }
 
@@ -2109,8 +2117,7 @@ where
         session_id: SessionId,
         message: T,
     ) -> Result<(), ServerError> {
-        let ttl = DEFAULT_TTL;
-        self.send_message_with(session_id, message, ReliabilityMode::Unreliable, ttl)
+        self.send_game(session_id, message, ReliabilityMode::Unreliable, None)
             .await
     }
 

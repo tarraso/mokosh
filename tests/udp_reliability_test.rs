@@ -892,3 +892,124 @@ async fn udp_per_ip_session_creation_flood_is_limited() {
         other => panic!("expected GameMessage after flood, got {other:?}"),
     }
 }
+
+/// One `Reliable` message must not stop the `ReliableOrdered` ones after it, and
+/// more than a send window of them must get through. The network loses nothing.
+#[tokio::test]
+async fn udp_mixed_reliable_modes_all_arrive() {
+    const COUNT: u32 = 150;
+    let (ready, address) = tokio::sync::oneshot::channel();
+    let udp = UdpServer::new("127.0.0.1:0".parse().unwrap())
+        .with_datagram_encryption([1; 32])
+        .with_ready(ready);
+    let (incoming, outgoing, _task) = ReliableServerLink::new(fast_reliability())
+        .wrap(udp)
+        .start();
+    let mut server = Server::new(incoming, outgoing);
+
+    let (in_tx, in_rx) = mpsc::channel(64);
+    let (out_tx, out_rx) = mpsc::channel(64);
+    let config = ClientConfig {
+        reliability: Some(fast_reliability()),
+        ..Default::default()
+    };
+    let mut client = Client::with_full_config(
+        in_rx,
+        out_tx,
+        json(),
+        json(),
+        config,
+        None,
+        NoCompressor,
+        NoEncryptor,
+        None,
+    );
+    client.connect().await.unwrap();
+    let handle = client.handle();
+    let udp = UdpClient::new(address.await.unwrap().to_string()).with_datagram_encryption([1; 32]);
+    let link = ReliableLink::new(udp, fast_reliability());
+    tokio::spawn(client.run_with(link, in_tx, out_rx));
+
+    let mut sender = Some(handle);
+    let mut got = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        while got.len() < COUNT as usize {
+            match server.tick().await.unwrap() {
+                Some(GameEvent::PlayerConnected(_)) => {
+                    let handle = sender.take().unwrap();
+                    tokio::spawn(async move {
+                        for seq in 0..COUNT {
+                            let mode = match seq % 10 {
+                                5 => ReliabilityMode::Reliable,
+                                _ => ReliabilityMode::ReliableOrdered,
+                            };
+                            let message = TestMsg { seq, value: 0.0 };
+                            handle.send_message(json(), &message, mode, None).unwrap();
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    });
+                }
+                Some(GameEvent::GameMessage { envelope, .. }) => {
+                    got.push(json().decode::<TestMsg>(&envelope.payload).unwrap().seq);
+                }
+                Some(GameEvent::PlayerDisconnected(_)) => break,
+                _ => {}
+            }
+        }
+    })
+    .await;
+    got.sort();
+    assert_eq!(got, (0..COUNT).collect::<Vec<_>>());
+}
+
+/// The TTL given to `send_message_with` reaches the reliability layer.
+#[tokio::test]
+async fn message_ttl_overrides_the_default() {
+    use kudel_protocol::{PeerIdentity, ReliabilitySupport, TransportEvent};
+    let (net_tx, net_rx) = mpsc::channel(64);
+    let (to_net, mut sent) = mpsc::channel(64);
+    let (incoming, outgoing) = ReliableServerLink::new(fast_reliability())
+        .with_tick(Duration::from_millis(5))
+        .spawn(net_rx, to_net);
+    let mut server = Server::new(incoming, outgoing);
+    let session_id = SessionId::new_v4();
+    net_tx
+        .send(TransportEvent::Opened {
+            session_id,
+            identity: PeerIdentity::Anonymous,
+            reliability: ReliabilitySupport::Off,
+        })
+        .await
+        .unwrap();
+    let hello = SessionEnvelope::new(session_id, reliable_hello());
+    net_tx.send(TransportEvent::Message(hello)).await.unwrap();
+    let wait = Duration::from_secs(5);
+    let connected = async {
+        while !matches!(
+            server.tick().await.unwrap(),
+            Some(GameEvent::PlayerConnected(_))
+        ) {}
+    };
+    tokio::time::timeout(wait, connected).await.unwrap();
+
+    let message = TestMsg { seq: 1, value: 0.0 };
+    let ttl = Duration::from_millis(50); // the default is 30 s
+    server
+        .send_message_with(session_id, message, ReliabilityMode::Reliable, ttl)
+        .await
+        .unwrap();
+    let dropped = async {
+        while !matches!(
+            server.tick().await.unwrap(),
+            Some(GameEvent::MessageDropped { .. })
+        ) {}
+    };
+    tokio::time::timeout(wait, dropped).await.unwrap();
+    // The other side is told not to wait for it.
+    let skipped = async {
+        while !matches!(sent.recv().await.unwrap(),
+            TransportCommand::Send(m) if m.envelope.route_id == routes::SKIP)
+        {}
+    };
+    tokio::time::timeout(wait, skipped).await.unwrap();
+}

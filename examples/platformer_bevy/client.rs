@@ -241,6 +241,7 @@ fn input_system(
             flags: EnvelopeFlags::RELIABLE,
             payload_len,
             payload,
+            ttl: None,
         };
 
         msg_counter.0 = msg_counter.0.wrapping_add(1);

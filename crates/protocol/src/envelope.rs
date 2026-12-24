@@ -1,6 +1,7 @@
 use crate::error::{EnvelopeError, EnvelopeResult as Result};
 use bitflags::bitflags;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use std::time::Duration;
 
 bitflags! {
     /// Envelope flags indicating message properties
@@ -87,6 +88,10 @@ pub struct Envelope {
 
     /// Actual message payload
     pub payload: Bytes,
+
+    /// How long the reliability layer keeps resending this message; `None` means
+    /// its default. Local to the sender: never sent over the network.
+    pub ttl: Option<Duration>,
 }
 
 /// Size of the envelope header in bytes (excluding payload)
@@ -133,6 +138,7 @@ impl Envelope {
             flags,
             payload_len,
             payload,
+            ttl: None,
         }
     }
 
@@ -240,6 +246,7 @@ impl Envelope {
             flags,
             payload_len,
             payload,
+            ttl: None,
         };
 
         envelope.validate()?;

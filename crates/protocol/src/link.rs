@@ -158,7 +158,8 @@ impl<P: PeerSet> Bridge<P> {
             // The rejection of a client that is already gone, for example.
             return;
         };
-        match pipe.stamp_outgoing(&mut env, mode, self.default_ttl, now) {
+        let ttl = env.ttl.take().unwrap_or(self.default_ttl);
+        match pipe.stamp_outgoing(&mut env, mode, ttl, now) {
             Ok(()) => {
                 let _ = self.net_out_tx.send(P::join_out(key, env)).await;
             }

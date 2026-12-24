@@ -21,6 +21,7 @@ use crate::error::{ProtocolError, Result};
 ///
 /// - v2.1 adds `ErrorReason::Refused` and `DisconnectReason::Replaced`. The server
 ///   sends older clients reasons they know.
+/// - v2.1 also adds the `SKIP` message. Older peers ignore it.
 pub const CURRENT_PROTOCOL_VERSION: u16 = 0x0201;
 
 /// Minimum supported protocol version (v2.0)

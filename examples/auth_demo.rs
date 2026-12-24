@@ -5,12 +5,16 @@
 //! This example shows:
 //! - Server configuration with auth_required = true
 //! - MockAuthProvider accepting "mock" method
-//! - Client authenticate() API
+//! - A real login through ClientHandle::authenticate()
 //! - AUTH_REQUEST/AUTH_RESPONSE message exchange
 
+use kudel_client::Client;
 use kudel_protocol::auth::{AuthProvider, MockAuthProvider};
-use kudel_server::ServerConfig;
+use kudel_protocol::{compression::NoCompressor, encryption::NoEncryptor, CodecType};
+use kudel_server::transport::{MemoryServer, PeerIdentity, ServerTransport};
+use kudel_server::{Server, ServerConfig};
 use std::sync::Arc;
+use tokio::sync::mpsc;
 
 #[tokio::main]
 async fn main() {
@@ -58,25 +62,43 @@ async fn main() {
     println!("  hello_timeout: {:?}", config.hello_timeout);
     println!("  keepalive_interval: {:?}", config.keepalive_interval);
 
-    println!("\n=== Usage Example ===");
-    println!("Server setup:");
-    println!("  let auth_provider = Arc::new(MockAuthProvider);");
-    println!("  let mut config = ServerConfig::default();");
-    println!("  config.auth_required = true;");
-    println!("  let server = Server::with_auth(");
-    println!("      incoming_rx, outgoing_tx,");
-    println!("      CodecType::from_id(1).unwrap(),");
-    println!("      CodecType::from_id(1).unwrap(),");
-    println!("      config, None, Some(auth_provider),");
-    println!("  );");
+    println!("\n=== Login ===");
+    let (transport, connector) = MemoryServer::new();
+    let (incoming, outgoing, _task) = transport.start();
+    let json = CodecType::from_id(1).unwrap();
+    let mut server = Server::with_full_config(
+        incoming,
+        outgoing,
+        json,
+        json,
+        config,
+        None,
+        Some(auth_provider),
+        NoCompressor,
+        NoEncryptor,
+    );
+    tokio::spawn(async move { while server.tick().await.is_ok() {} });
 
-    println!("\nClient authentication:");
-    println!("  client.authenticate(\"mock\", b\"my-credentials\").await?;");
+    for method in ["mock", "passcode"] {
+        let (incoming_tx, incoming_rx) = mpsc::channel(100);
+        let (outgoing_tx, outgoing_rx) = mpsc::channel(100);
+        let mut client = Client::new(incoming_rx, outgoing_tx);
+        client.connect().await.expect("send HELLO");
+        let handle = client.handle();
+        let transport = connector
+            .connect(PeerIdentity::Anonymous)
+            .expect("server runs");
+        tokio::spawn(client.run_with(transport, incoming_tx, outgoing_rx));
+        match handle.authenticate(method, b"my-credentials").await {
+            Ok(session) => println!("  '{method}': accepted, session {session:?}"),
+            Err(error) => println!("  '{method}': {error}"),
+        }
+    }
 
     println!("\n=== Authentication Flow ===");
     println!("1. Client connects (HELLO → HELLO_OK)");
     println!("2. HELLO_OK includes auth_required=true");
-    println!("3. Client calls authenticate(method, credentials)");
+    println!("3. Client calls handle.authenticate(method, credentials)");
     println!("4. Client sends AUTH_REQUEST");
     println!("5. Server validates via AuthProvider");
     println!("6. Server sends AUTH_RESPONSE");
