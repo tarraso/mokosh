@@ -6,7 +6,7 @@
 
 pub mod resume;
 pub mod transport;
-use kudel_protocol::{resume::*, PlayerId};
+use kudel_protocol::{open_payload, resume::*, PayloadError, PlayerId};
 use resume::Guests;
 
 use kudel_protocol::{
@@ -1271,7 +1271,7 @@ where
     async fn accept_game_message(
         &mut self,
         session_id: SessionId,
-        envelope: Envelope,
+        mut envelope: Envelope,
     ) -> Result<(), ServerError> {
         // Rate limiting: check if tokens are available
         let session_state = self.sessions.get_mut(&session_id).ok_or_else(|| {
@@ -1353,6 +1353,12 @@ where
             );
             return Ok(());
         }
+
+        // Last, so that only messages that will be delivered cost any CPU time.
+        open_payload(&mut envelope, &self.compressor, &self.encryptor).map_err(|e| match e {
+            PayloadError::Decompression(_) => ServerError::DecompressionError(e.to_string()),
+            _ => ServerError::DecryptionError(e.to_string()),
+        })?;
 
         // Send game message event for application to handle
         tracing::debug!(session = %session_id, route_id = envelope.route_id, "Game message received");

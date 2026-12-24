@@ -50,6 +50,7 @@ pub mod error;
 pub mod link;
 pub mod message_registry;
 pub mod messages;
+pub mod payload;
 #[cfg(all(feature = "quic", not(feature = "wasm")))]
 pub mod quic;
 pub mod reliability;
@@ -70,6 +71,7 @@ pub use messages::{
     ack_channel, Ack, Disconnect, DisconnectReason, ErrorReason, Hello, HelloError, HelloOk,
     MessageDropped, Ping, Pong,
 };
+pub use payload::{open_payload, PayloadError};
 pub use reliability::{
     ExpiredMessage, Inbound, MonoMillisecond, ReceiveOutcome, ReliabilityConfig, ReliabilityMode,
     ReliablePipe, SessionPipe, TickOutput, WindowFull,

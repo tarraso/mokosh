@@ -43,6 +43,7 @@ use kudel_protocol::{
         routes, AuthRequest, AuthResponse, Disconnect, DisconnectReason, Hello, HelloError,
         HelloOk, Ping, Pong,
     },
+    open_payload,
     reliability::{ExpiredMessage, ReliabilityConfig, ReliabilityMode},
     CodecType, ConnectionState, Envelope, EnvelopeFlags, MessageDropped, MessageRegistry,
     CURRENT_PROTOCOL_VERSION, MIN_PROTOCOL_VERSION,
@@ -814,8 +815,12 @@ where
 
     /// Handles game messages (route_id >= 100). Dedup/reorder happen in the link
     /// layer; the loop just forwards delivered messages to the app.
-    async fn handle_game_message(&mut self, envelope: Envelope) {
+    async fn handle_game_message(&mut self, mut envelope: Envelope) {
         tracing::debug!(route_id = envelope.route_id, "Received game message");
+        if let Err(error) = open_payload(&mut envelope, &self.compressor, &self.encryptor) {
+            tracing::error!(route_id = envelope.route_id, %error, "Discarding game message");
+            return;
+        }
         self.forward_game_message(envelope).await;
     }
 

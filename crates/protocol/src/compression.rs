@@ -39,7 +39,17 @@ pub enum CompressionError {
     /// Decompression failed
     #[error("Decompression failed: {0}")]
     DecompressionFailed(String),
+
+    /// The original data is larger than the configured limit
+    #[error("Payload exceeds the {max} byte decompressed size limit")]
+    TooLarge { max: usize },
 }
+
+/// Default limit on the decompressed size of one payload (1 MiB).
+///
+/// A few kilobytes can expand to gigabytes, so the limit is checked before or while
+/// decompressing, never after.
+pub const DEFAULT_MAX_DECOMPRESSED_SIZE: usize = 1024 * 1024;
 
 pub type CompressionResult<T> = Result<T, CompressionError>;
 
@@ -103,13 +113,14 @@ impl Compressor for NoCompressor {
 #[derive(Debug, Clone)]
 pub struct ZstdCompressor {
     level: i32,
+    max_size: usize,
 }
 
 #[cfg(feature = "compression")]
 impl ZstdCompressor {
     /// Creates a new Zstd compressor with default level (3)
     pub fn new() -> Self {
-        Self { level: 3 }
+        Self::with_level(3)
     }
 
     /// Creates a new Zstd compressor with custom compression level (1-22)
@@ -118,7 +129,17 @@ impl ZstdCompressor {
     /// - Level 3: Default, good balance
     /// - Level 22: Slowest, highest ratio
     pub fn with_level(level: i32) -> Self {
-        Self { level }
+        Self {
+            level,
+            max_size: DEFAULT_MAX_DECOMPRESSED_SIZE,
+        }
+    }
+
+    /// Overrides the limit on uncompressed payload size. Use the same value on
+    /// both ends: larger payloads are refused when sending and when receiving.
+    pub fn with_max_size(mut self, max_size: usize) -> Self {
+        self.max_size = max_size;
+        self
     }
 }
 
@@ -132,12 +153,15 @@ impl Default for ZstdCompressor {
 #[cfg(feature = "compression")]
 impl Compressor for ZstdCompressor {
     fn compress(&self, data: &[u8]) -> CompressionResult<Bytes> {
+        check_size(data.len(), self.max_size)?;
         let compressed = zstd::encode_all(data, self.level)?;
         Ok(Bytes::from(compressed))
     }
 
     fn decompress(&self, data: &[u8]) -> CompressionResult<Bytes> {
-        let decompressed = zstd::decode_all(data)?;
+        let decompressed = zstd::bulk::decompress(data, self.max_size).map_err(|e| {
+            CompressionError::DecompressionFailed(format!("{e} (limit: {} bytes)", self.max_size))
+        })?;
         Ok(Bytes::from(decompressed))
     }
 
@@ -152,13 +176,24 @@ impl Compressor for ZstdCompressor {
 /// Provides fastest compression with moderate ratio.
 #[cfg(feature = "compression")]
 #[derive(Debug, Clone)]
-pub struct Lz4Compressor;
+pub struct Lz4Compressor {
+    max_size: usize,
+}
 
 #[cfg(feature = "compression")]
 impl Lz4Compressor {
     /// Creates a new Lz4 compressor
     pub fn new() -> Self {
-        Self
+        Self {
+            max_size: DEFAULT_MAX_DECOMPRESSED_SIZE,
+        }
+    }
+
+    /// Overrides the limit on uncompressed payload size. Use the same value on
+    /// both ends: larger payloads are refused when sending and when receiving.
+    pub fn with_max_size(mut self, max_size: usize) -> Self {
+        self.max_size = max_size;
+        self
     }
 }
 
@@ -172,6 +207,7 @@ impl Default for Lz4Compressor {
 #[cfg(feature = "compression")]
 impl Compressor for Lz4Compressor {
     fn compress(&self, data: &[u8]) -> CompressionResult<Bytes> {
+        check_size(data.len(), self.max_size)?;
         // Prepend original size (u32 big-endian) for decompression
         let original_size = data.len() as u32;
         let compressed_data =
@@ -196,6 +232,8 @@ impl Compressor for Lz4Compressor {
 
         let size_bytes: [u8; 4] = data[0..4].try_into().unwrap();
         let original_size = u32::from_be_bytes(size_bytes) as usize;
+        // The prefix comes from the peer and decides how much memory is allocated.
+        check_size(original_size, self.max_size)?;
 
         // Decompress the rest
         let compressed_data = &data[4..];
@@ -210,9 +248,52 @@ impl Compressor for Lz4Compressor {
     }
 }
 
+#[cfg(feature = "compression")]
+fn check_size(size: usize, max: usize) -> CompressionResult<()> {
+    if size > max {
+        return Err(CompressionError::TooLarge { max });
+    }
+    Ok(())
+}
+
 #[cfg(all(test, feature = "compression"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decompression_bombs_are_refused() {
+        let limit = 10_000;
+        let bomb = vec![0; 50_000_000];
+        let unlimited = ZstdCompressor::new().with_max_size(usize::MAX);
+        let packed = unlimited.compress(&bomb).unwrap();
+        assert!(packed.len() < 10_000);
+        let zstd = ZstdCompressor::new().with_max_size(limit);
+        assert!(zstd.decompress(&packed).is_err());
+
+        let unlimited = Lz4Compressor::new().with_max_size(usize::MAX);
+        let packed = unlimited.compress(&bomb).unwrap();
+        let lz4 = Lz4Compressor::new().with_max_size(limit);
+        assert!(lz4.decompress(&packed).is_err());
+        // A lying size prefix must not trigger the allocation it asks for.
+        assert!(matches!(
+            lz4.decompress(&[0xff; 32]),
+            Err(CompressionError::TooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn payload_at_the_limit_is_accepted_and_one_byte_more_is_not() {
+        let zstd = ZstdCompressor::new().with_max_size(5_000);
+        let lz4 = Lz4Compressor::new().with_max_size(5_000);
+        let data = vec![7; 5_000];
+        assert_eq!(
+            zstd.decompress(&zstd.compress(&data).unwrap()).unwrap(),
+            data
+        );
+        assert_eq!(lz4.decompress(&lz4.compress(&data).unwrap()).unwrap(), data);
+        assert!(zstd.compress(&[7; 5_001]).is_err());
+        assert!(lz4.compress(&[7; 5_001]).is_err());
+    }
 
     #[test]
     fn test_zstd_compression() {
