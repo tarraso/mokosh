@@ -72,7 +72,7 @@ async fn server_mode(
             .with_datagram_encryption(PSK)
             .require_encryption(true)
     } else {
-        transport
+        transport.require_encryption(false)
     };
     tasks.0.push(tokio::spawn(async move {
         transport.run(in_tx, out_rx, Some(ready_tx)).await.unwrap();
@@ -434,7 +434,7 @@ async fn network_change(encrypted: bool) {
             let udp = if encrypted {
                 udp.with_datagram_encryption(PSK).require_encryption(true)
             } else {
-                udp
+                udp.require_encryption(false)
             };
             (
                 client,

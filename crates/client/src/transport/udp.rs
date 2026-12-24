@@ -75,7 +75,7 @@ impl UdpClient {
         Self {
             server_addr: server_addr.into(),
             psk: None,
-            require_encryption: false,
+            require_encryption: true,
         }
     }
 
@@ -89,9 +89,12 @@ impl UdpClient {
         self
     }
 
-    /// Requires a pre-shared key to be configured. When set, [`Transport::run`]
-    /// returns [`UdpClientError::EncryptionRequired`] if no key was provided via
-    /// [`with_datagram_encryption`](Self::with_datagram_encryption).
+    /// On by default: without a key, [`Transport::run`] returns
+    /// [`UdpClientError::EncryptionRequired`].
+    ///
+    /// `false` allows plaintext UDP. Sessions are then tied to an address only, so
+    /// anyone on the network path can read, forge and replay their messages. Use it
+    /// only on a trusted network or for tests.
     pub fn require_encryption(mut self, required: bool) -> Self {
         self.require_encryption = required;
         self
@@ -114,6 +117,9 @@ impl Transport for UdpClient {
             return Err(UdpClientError::EncryptionRequired);
         }
         let psk = self.psk;
+        if psk.is_none() {
+            tracing::warn!("UDP runs without encryption: messages can be read and forged");
+        }
         // Bootstrap (epoch-0) keys for the handshake: (outbound c2s, inbound s2c).
         let bootstrap = psk.as_ref().map(|psk| {
             let (kb_c2s, kb_s2c) = bootstrap_keys(psk);
@@ -412,7 +418,7 @@ pub enum UdpClientError {
     #[error("Socket error: {0}")]
     SocketError(String),
 
-    #[error("UDP encryption is required but no authenticating datagram sealer was configured")]
+    #[error("UDP needs a key: call with_datagram_encryption(psk), or require_encryption(false) to accept unauthenticated plaintext")]
     EncryptionRequired,
 }
 
@@ -453,7 +459,7 @@ mod tests {
         let (incoming_tx, mut incoming_rx) = mpsc::channel(16);
         let (outgoing_tx, outgoing_rx) = mpsc::channel(16);
 
-        let client = UdpClient::new(server_addr.to_string());
+        let client = UdpClient::new(server_addr.to_string()).require_encryption(false);
         let handle = tokio::spawn(async move {
             let _ = client.run(incoming_tx, outgoing_rx).await;
         });
@@ -480,7 +486,7 @@ mod tests {
         let (incoming_tx, mut incoming_rx) = mpsc::channel(16);
         let (outgoing_tx, outgoing_rx) = mpsc::channel(16);
 
-        let client = UdpClient::new(server_addr.to_string());
+        let client = UdpClient::new(server_addr.to_string()).require_encryption(false);
         let handle = tokio::spawn(async move {
             let _ = client.run(incoming_tx, outgoing_rx).await;
         });
@@ -511,7 +517,7 @@ mod tests {
         let (incoming_tx, _incoming_rx) = mpsc::channel(16);
         let (_outgoing_tx, outgoing_rx) = mpsc::channel(16);
 
-        let client = UdpClient::new("not a valid addr");
+        let client = UdpClient::new("not a valid addr").require_encryption(false);
         let result = client.run(incoming_tx, outgoing_rx).await;
         assert!(result.is_err());
     }
@@ -521,7 +527,7 @@ mod tests {
         let (incoming_tx, _incoming_rx) = mpsc::channel(16);
         let (_outgoing_tx, outgoing_rx) = mpsc::channel(16);
 
-        let client = UdpClient::new("127.0.0.1:9").require_encryption(true);
+        let client = UdpClient::new("127.0.0.1:9");
         let result = client.run(incoming_tx, outgoing_rx).await;
         assert!(matches!(result, Err(UdpClientError::EncryptionRequired)));
     }

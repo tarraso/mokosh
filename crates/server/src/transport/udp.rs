@@ -229,7 +229,7 @@ impl UdpServer {
             session_rate_limit: UdpSessionRateLimitConfig::default(),
             address_validation: UdpAddressValidationConfig::default(),
             psk: None,
-            require_encryption: false,
+            require_encryption: true,
         }
     }
 
@@ -258,10 +258,12 @@ impl UdpServer {
         self
     }
 
-    /// Requires a pre-shared key to be configured. When set, [`UdpServer::run`]
-    /// returns [`UdpServerError::EncryptionRequired`] if no key was provided via
-    /// [`with_datagram_encryption`](Self::with_datagram_encryption), rather than
-    /// silently accepting plaintext UDP.
+    /// On by default: without a key, [`UdpServer::run`] returns
+    /// [`UdpServerError::EncryptionRequired`].
+    ///
+    /// `false` allows plaintext UDP. Sessions are then tied to an address only, so
+    /// anyone on the network path can read, forge and replay their messages. Use it
+    /// only on a trusted network or for tests.
     pub fn require_encryption(mut self, required: bool) -> Self {
         self.require_encryption = required;
         self
@@ -288,6 +290,9 @@ impl UdpServer {
             return Err(UdpServerError::EncryptionRequired);
         }
         let psk = self.psk;
+        if psk.is_none() {
+            tracing::warn!("UDP runs without encryption: messages can be read and forged");
+        }
         let bootstrap = psk
             .as_ref()
             .map(|psk| BootstrapRecords::derive(psk, Role::Server));
@@ -702,7 +707,7 @@ pub enum UdpServerError {
     #[error("Failed to generate UDP address-validation secret: {0}")]
     RandomnessError(String),
 
-    #[error("UDP encryption is required but no authenticating datagram sealer was configured")]
+    #[error("UDP needs a key: call with_datagram_encryption(psk), or require_encryption(false) to accept unauthenticated plaintext")]
     EncryptionRequired,
 }
 
@@ -754,7 +759,9 @@ mod tests {
         let bound_addr = probe.local_addr().unwrap();
         drop(probe);
 
-        let server = UdpServer::new(bound_addr).with_session_rate_limit(config);
+        let server = UdpServer::new(bound_addr)
+            .require_encryption(false)
+            .with_session_rate_limit(config);
         tokio::spawn(async move {
             let _ = server.run(incoming_tx, outgoing_rx, Some(ready_tx)).await;
         });
@@ -1491,7 +1498,7 @@ mod tests {
         let (incoming_tx, _incoming_rx) = mpsc::channel(1);
         let (_outgoing_tx, outgoing_rx) = mpsc::channel(1);
 
-        let server = UdpServer::new(addr).require_encryption(true);
+        let server = UdpServer::new(addr);
         let result = server.run(incoming_tx, outgoing_rx, None).await;
         assert!(matches!(result, Err(UdpServerError::EncryptionRequired)));
     }
