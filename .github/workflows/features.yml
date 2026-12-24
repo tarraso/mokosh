@@ -197,3 +197,17 @@ jobs:
               cargo clippy -p ${{ matrix.crate }} --no-default-features --features "${{ matrix.features }}" -- -D warnings
             fi
           fi
+
+  package:
+    name: Package for crates.io
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      # Builds every published crate from its packaged form; uploads nothing.
+      - name: Package crates
+        run: cargo package --workspace --exclude kudel-bindings --exclude kudel-examples-shared

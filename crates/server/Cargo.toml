@@ -1,18 +1,24 @@
 [package]
 name = "kudel-server"
+description = "Authoritative game server for the Kudel networking library: WebSocket, UDP and QUIC transports"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[package.metadata.docs.rs]
+features = ["quic"]
 
 [features]
 default = []
 quic = ["kudel-protocol/quic", "quinn"]
 
 [dependencies]
-kudel-protocol = { path = "../protocol" }
-kudel-client = { path = "../client" }
+kudel-protocol = { version = "0.1.0", path = "../protocol" }
+kudel-client = { version = "0.1.0", path = "../client" }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "macros", "net"] }
 thiserror = { workspace = true }
 bytes = { workspace = true }

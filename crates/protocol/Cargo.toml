@@ -1,10 +1,16 @@
 [package]
 name = "kudel-protocol"
+description = "Message envelope, codecs, encryption and reliability layer of the Kudel game networking library"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[package.metadata.docs.rs]
+features = ["quic"]
 
 [features]
 default = []

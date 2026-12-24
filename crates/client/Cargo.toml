@@ -1,10 +1,16 @@
 [package]
 name = "kudel-client"
+description = "Game client for the Kudel networking library: WebSocket, UDP, QUIC and browser transports"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[package.metadata.docs.rs]
+features = ["quic"]
 
 [features]
 default = ["native"]
@@ -13,7 +19,7 @@ quic = ["native", "kudel-protocol/quic", "quinn"]
 wasm = ["wasm-bindgen", "web-sys", "js-sys", "wasm-bindgen-futures"]
 
 [dependencies]
-kudel-protocol = { path = "../protocol", default-features = false }
+kudel-protocol = { version = "0.1.0", path = "../protocol", default-features = false }
 thiserror = { workspace = true }
 bytes = { workspace = true }
 async-trait = { workspace = true }
