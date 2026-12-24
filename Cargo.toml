@@ -13,11 +13,18 @@ default-members = ["."]
 
 [package]
 name = "kudel"
+description = "Networking library for multiplayer games with an authoritative server"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/tarraso/kudel"
 authors = ["Kudel Contributors"]
+keywords.workspace = true
+categories.workspace = true
+exclude = [".github", "*.sh", "Trunk.toml"]
+
+[package.metadata.docs.rs]
+features = ["quic"]
 
 [features]
 default = ["native"]
@@ -27,10 +34,10 @@ wasm = ["kudel-client/wasm"]
 quic = ["native", "kudel-protocol/quic", "kudel-client/quic", "kudel-server/quic"]
 
 [dependencies]
-kudel-protocol = { path = "crates/protocol", default-features = false }
-kudel-server = { path = "crates/server", optional = true }
-kudel-client = { path = "crates/client", default-features = false }
-kudel-simulation = { path = "crates/simulation", optional = true }
+kudel-protocol = { version = "0.1.0", path = "crates/protocol", default-features = false }
+kudel-server = { version = "0.1.0", path = "crates/server", optional = true }
+kudel-client = { version = "0.1.0", path = "crates/client", default-features = false }
+kudel-simulation = { version = "0.1.0", path = "crates/simulation", optional = true }
 tokio = { workspace = true, default-features = false, features = ["sync", "macros"] }
 bytes = { workspace = true }
 tokio-tungstenite = { workspace = true, optional = true }
@@ -210,6 +217,8 @@ edition = "2021"
 license = "MIT"
 repository = "https://github.com/tarraso/kudel"
 authors = ["Kudel Contributors"]
+keywords = ["gamedev", "networking", "multiplayer", "netcode", "quic"]
+categories = ["game-development", "network-programming"]
 
 [workspace.dependencies]
 bytes = "1.5"
