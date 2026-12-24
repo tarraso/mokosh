@@ -1,4 +1,4 @@
-//! Authentication system for Mokosh
+//! Authentication system for Kudel
 //!
 //! Provides the `AuthProvider` trait for implementing custom authentication
 //! mechanisms (passcode, Steam, Google OAuth, etc.) and a `MockAuthProvider`

@@ -1,24 +1,24 @@
 #![cfg(feature = "native")]
 //! Reconnect through a real UDP proxy that changes its server-facing endpoint.
 use bytes::Bytes;
-use mokosh_client::reconnect::{
+use kudel_client::reconnect::{
     ReconnectConfig, ReconnectMessage, ReconnectState, ReconnectingClient,
 };
-use mokosh_client::transport::udp::UdpClient;
-use mokosh_client::transport::ReliableLink;
-use mokosh_client::{Client, ClientConfig};
-use mokosh_protocol::compression::NoCompressor;
-use mokosh_protocol::encryption::NoEncryptor;
-use mokosh_protocol::messages::routes;
-use mokosh_protocol::udp_record::{bootstrap_keys, session_keys, Direction};
-use mokosh_protocol::{
+use kudel_client::transport::udp::UdpClient;
+use kudel_client::transport::ReliableLink;
+use kudel_client::{Client, ClientConfig};
+use kudel_protocol::compression::NoCompressor;
+use kudel_protocol::encryption::NoEncryptor;
+use kudel_protocol::messages::routes;
+use kudel_protocol::udp_record::{bootstrap_keys, session_keys, Direction};
+use kudel_protocol::{
     CodecType, Envelope, RecordKey, ReliabilityConfig, ReliabilityMode, SessionId,
     UdpAddressChallenge, UdpAddressResponse, EPOCH_BOOTSTRAP, EPOCH_SESSION,
 };
-use mokosh_protocol_derive::GameMessage;
-use mokosh_server::transport::udp::UdpServer;
-use mokosh_server::transport::ReliableServerLink;
-use mokosh_server::{GameEvent, Server, ServerConfig};
+use kudel_protocol_derive::GameMessage;
+use kudel_server::transport::udp::UdpServer;
+use kudel_server::transport::ReliableServerLink;
+use kudel_server::{GameEvent, Server, ServerConfig};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -100,13 +100,13 @@ async fn server_mode(
         NoEncryptor,
     );
     let (events_tx, events_rx) = mpsc::channel(100);
-    let mut world = mokosh_examples_shared::platformer::PlatformerSimulation::new();
+    let mut world = kudel_examples_shared::platformer::PlatformerSimulation::new();
     let mut snapshot_id = 0;
     tasks.0.push(tokio::spawn(async move {
         loop {
             if let Some(event) = server.tick().await.unwrap() {
-                use mokosh_examples_shared::platformer::{GameState, PlayerInput, Simulation};
-                use mokosh_protocol::GameMessage;
+                use kudel_examples_shared::platformer::{GameState, PlayerInput, Simulation};
+                use kudel_protocol::GameMessage;
                 match &event {
                     GameEvent::GuestCreated(id) => world.add_player(*id),
                     GameEvent::GuestEnded(id) => world.remove_player(*id),
@@ -126,7 +126,7 @@ async fn server_mode(
                             .supply_resume_snapshot(
                                 *player_id,
                                 *session_id,
-                                mokosh_protocol::resume::ResumeSnapshot {
+                                kudel_protocol::resume::ResumeSnapshot {
                                     snapshot_id,
                                     route_id: GameState::ROUTE_ID,
                                     schema_hash: GameState::SCHEMA_HASH,
@@ -534,10 +534,10 @@ async fn encrypted_udp_reconnect_rejects_previous_session_packets() {
 
 async fn guest_ready(
     status: &mut watch::Receiver<ReconnectState>,
-    handle: &mokosh_client::reconnect::ReconnectHandle,
+    handle: &kudel_client::reconnect::ReconnectHandle,
     after: u64,
     expected_x: Option<f32>,
-) -> (u64, mokosh_protocol::PlayerId, SessionId) {
+) -> (u64, kudel_protocol::PlayerId, SessionId) {
     tokio::time::timeout(Duration::from_secs(8), async {
         loop {
             let state = status.borrow_and_update().clone();
@@ -548,7 +548,7 @@ async fn guest_ready(
                     snapshot,
                     ..
                 } => {
-                    let world: mokosh_examples_shared::platformer::GameState =
+                    let world: kudel_examples_shared::platformer::GameState =
                         serde_json::from_slice(&snapshot.payload).unwrap();
                     assert_eq!(world.players.len(), 1, "no duplicate character");
                     if let Some(x) = expected_x {
@@ -564,7 +564,7 @@ async fn guest_ready(
                             ReliabilityMode::Unreliable,
                             None
                         ),
-                        Err(mokosh_client::reconnect::ReconnectSendError::NotConnected)
+                        Err(kudel_client::reconnect::ReconnectSendError::NotConnected)
                     ));
                     assert!(handle
                         .confirm_snapshot(generation.saturating_sub(1), snapshot_id)

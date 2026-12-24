@@ -1,6 +1,6 @@
 #!/bin/bash
 
-# Mokosh Multiplayer Demo Launcher
+# Kudel Multiplayer Demo Launcher
 # Launches server and multiple Godot clients for testing
 
 set -e
@@ -30,7 +30,7 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         -h|--help)
-            echo "Mokosh Multiplayer Demo Launcher"
+            echo "Kudel Multiplayer Demo Launcher"
             echo ""
             echo "Usage: $0 [OPTIONS]"
             echo ""
@@ -78,7 +78,7 @@ cleanup() {
 # Set trap for cleanup on exit
 trap cleanup EXIT INT TERM
 
-echo "🎮 Mokosh Multiplayer Demo"
+echo "🎮 Kudel Multiplayer Demo"
 echo "=========================="
 echo "📁 Project: $GODOT_PROJECT"
 echo "👥 Clients: $NUM_CLIENTS"

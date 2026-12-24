@@ -1,7 +1,7 @@
 //! 2D Platformer Server over **UDP** with the reliability layer (Bevy demo).
 //!
 //! Same game logic as `bevy_platformer_server`, but the transport is `UdpServer`
-//! with Mokosh's reliability layer enabled. The HELLO handshake is reliable and
+//! with Kudel's reliability layer enabled. The HELLO handshake is reliable and
 //! negotiated; snapshots are sent unreliable-sequenced (latest-wins), which is
 //! the right choice for high-rate state and avoids saturating the ACK window.
 //!
@@ -11,14 +11,14 @@
 //! cargo run --example bevy_platformer_client_udp
 //! ```
 
-use mokosh_examples_shared::platformer::{PlatformerSimulation, PlayerInput, Simulation};
-use mokosh_examples_shared::DEMO_UDP_PSK;
-use mokosh_protocol::compression::NoCompressor;
-use mokosh_protocol::encryption::NoEncryptor;
-use mokosh_protocol::{CodecType, ReliabilityConfig, ReliabilityMode};
-use mokosh_server::transport::udp::UdpServer;
-use mokosh_server::transport::ReliableServerLink;
-use mokosh_server::{GameEvent, Server, ServerConfig};
+use kudel_examples_shared::platformer::{PlatformerSimulation, PlayerInput, Simulation};
+use kudel_examples_shared::DEMO_UDP_PSK;
+use kudel_protocol::compression::NoCompressor;
+use kudel_protocol::encryption::NoEncryptor;
+use kudel_protocol::{CodecType, ReliabilityConfig, ReliabilityMode};
+use kudel_server::transport::udp::UdpServer;
+use kudel_server::transport::ReliableServerLink;
+use kudel_server::{GameEvent, Server, ServerConfig};
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::sync::mpsc;

@@ -10,19 +10,17 @@
 //! cargo run --example platformer_client_udp
 //! ```
 
-use mokosh_client::reconnect::{
+use kudel_client::reconnect::{
     ReconnectConfig, ReconnectSendError, ReconnectState, ReconnectingClient,
 };
-use mokosh_client::transport::udp::UdpClient;
-use mokosh_client::transport::ReliableLink;
-use mokosh_client::{Client, ClientConfig};
-use mokosh_examples_shared::platformer::{
-    GameState, PlatformerSimulation, PlayerInput, Simulation,
-};
-use mokosh_examples_shared::DEMO_UDP_PSK;
-use mokosh_protocol::compression::NoCompressor;
-use mokosh_protocol::encryption::NoEncryptor;
-use mokosh_protocol::{CodecType, GameMessage, ReliabilityConfig, ReliabilityMode};
+use kudel_client::transport::udp::UdpClient;
+use kudel_client::transport::ReliableLink;
+use kudel_client::{Client, ClientConfig};
+use kudel_examples_shared::platformer::{GameState, PlatformerSimulation, PlayerInput, Simulation};
+use kudel_examples_shared::DEMO_UDP_PSK;
+use kudel_protocol::compression::NoCompressor;
+use kudel_protocol::encryption::NoEncryptor;
+use kudel_protocol::{CodecType, GameMessage, ReliabilityConfig, ReliabilityMode};
 use std::time::Duration;
 
 const SERVER_ADDR: &str = "127.0.0.1:8080";

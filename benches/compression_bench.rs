@@ -4,7 +4,7 @@
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 
 #[cfg(feature = "compression")]
-use mokosh_protocol::compression::{Compressor, Lz4Compressor, NoCompressor, ZstdCompressor};
+use kudel_protocol::compression::{Compressor, Lz4Compressor, NoCompressor, ZstdCompressor};
 
 #[cfg(feature = "compression")]
 fn bench_zstd_compression(c: &mut Criterion) {

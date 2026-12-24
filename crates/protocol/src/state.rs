@@ -1,4 +1,4 @@
-//! Connection state machine for Mokosh protocol
+//! Connection state machine for Kudel protocol
 //!
 //! State transitions:
 //! ```text

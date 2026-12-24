@@ -1,6 +1,6 @@
-//! Transport layer abstraction for Mokosh
+//! Transport layer abstraction for Kudel
 //!
-//! This module defines the core Transport trait that allows Mokosh
+//! This module defines the core Transport trait that allows Kudel
 //! to work with different network protocols (WebSocket, TCP, QUIC, in-memory, etc.)
 //! while keeping the client and server event loops transport-agnostic.
 
@@ -10,7 +10,7 @@ use async_trait::async_trait;
 
 /// Transport layer abstraction for network communication
 ///
-/// This trait allows Mokosh to support multiple transport protocols
+/// This trait allows Kudel to support multiple transport protocols
 /// (WebSocket, TCP, QUIC, in-memory channels, etc.) while keeping the
 /// event loop implementation transport-agnostic.
 ///
@@ -23,8 +23,8 @@ use async_trait::async_trait;
 ///
 /// ```no_run
 /// use async_trait::async_trait;
-/// use mokosh_protocol::transport::Transport;
-/// use mokosh_protocol::Envelope;
+/// use kudel_protocol::transport::Transport;
+/// use kudel_protocol::Envelope;
 /// use tokio::sync::mpsc;
 ///
 /// struct MyCustomTransport {

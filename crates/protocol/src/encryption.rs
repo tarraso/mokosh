@@ -1,4 +1,4 @@
-//! Encryption support for Mokosh protocol
+//! Encryption support for Kudel protocol
 //!
 //! This module provides encryption functionality for secure message transmission.
 //! Supported algorithms:
@@ -13,7 +13,7 @@
 //! ## Example
 //!
 //! ```
-//! use mokosh_protocol::encryption::{Encryptor, ChaCha20Poly1305Encryptor};
+//! use kudel_protocol::encryption::{Encryptor, ChaCha20Poly1305Encryptor};
 //!
 //! // Generate a 32-byte key (in production, use secure key generation)
 //! let key = [0x42; 32];

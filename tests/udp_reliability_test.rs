@@ -7,22 +7,22 @@
 //! integrate over genuine UDP sockets: HELLO handshake, ACK/retransmit plumbing,
 //! and ordered delivery all work end-to-end.
 
-use mokosh_client::transport::udp::UdpClient;
-use mokosh_client::transport::{ReliableLink, Transport};
-use mokosh_client::{Client, ClientConfig};
-use mokosh_protocol::compression::NoCompressor;
-use mokosh_protocol::encryption::NoEncryptor;
-use mokosh_protocol::messages::{
+use kudel_client::transport::udp::UdpClient;
+use kudel_client::transport::{ReliableLink, Transport};
+use kudel_client::{Client, ClientConfig};
+use kudel_protocol::compression::NoCompressor;
+use kudel_protocol::encryption::NoEncryptor;
+use kudel_protocol::messages::{
     routes, Disconnect, DisconnectReason, ErrorReason, Hello, HelloError,
 };
-use mokosh_protocol::{
+use kudel_protocol::{
     CodecType, Envelope, EnvelopeFlags, ReliabilityConfig, ReliabilityMode, SessionEnvelope,
     SessionId, UdpAddressChallenge, UdpAddressResponse, CURRENT_PROTOCOL_VERSION,
 };
-use mokosh_protocol_derive::GameMessage;
-use mokosh_server::transport::udp::{UdpServer, UdpSessionRateLimitConfig};
-use mokosh_server::transport::ReliableServerLink;
-use mokosh_server::{GameEvent, Server, ServerConfig};
+use kudel_protocol_derive::GameMessage;
+use kudel_server::transport::udp::{UdpServer, UdpSessionRateLimitConfig};
+use kudel_server::transport::ReliableServerLink;
+use kudel_server::{GameEvent, Server, ServerConfig};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::net::UdpSocket;

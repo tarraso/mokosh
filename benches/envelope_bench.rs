@@ -2,7 +2,7 @@
 
 use bytes::Bytes;
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
-use mokosh_protocol::envelope::{Envelope, EnvelopeFlags};
+use kudel_protocol::envelope::{Envelope, EnvelopeFlags};
 
 fn bench_envelope_encode(c: &mut Criterion) {
     let envelope = Envelope::new(

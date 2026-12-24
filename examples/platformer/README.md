@@ -21,7 +21,7 @@ Physics and message types are implemented in [crates/examples-shared/src/platfor
 Run these commands from the repository root. The bindings use the Godot 4.6 API.
 
 ```bash
-cargo build -p mokosh-bindings
+cargo build -p kudel-bindings
 
 # Terminal 1
 cargo run --example platformer_server

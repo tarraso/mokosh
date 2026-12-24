@@ -1,4 +1,4 @@
-//! UDP client transport for Mokosh (native-only)
+//! UDP client transport for Kudel (native-only)
 //!
 //! An alternative to the WebSocket transport for latency-sensitive games.
 //! Browsers cannot open raw UDP sockets, so this transport is native-only;
@@ -20,11 +20,11 @@ use super::Transport;
 use crate::compat::mpsc;
 use async_trait::async_trait;
 use bytes::Bytes;
-use mokosh_protocol::messages::routes;
-use mokosh_protocol::udp_record::{
+use kudel_protocol::messages::routes;
+use kudel_protocol::udp_record::{
     bootstrap_keys, counter_nonce, nonce_counter, session_keys, Direction, ReplayWindow,
 };
-use mokosh_protocol::{
+use kudel_protocol::{
     Envelope, EnvelopeFlags, RecordKey, UdpAddressChallenge, UdpAddressResponse, EPOCH_BOOTSTRAP,
     EPOCH_SESSION, SESSION_RANDOM_SIZE,
 };
@@ -83,7 +83,7 @@ impl UdpClient {
     /// 32-byte pre-shared key, matching the server's
     /// `with_datagram_encryption` configuration.
     /// A short handshake derives per-session, per-direction keys; see
-    /// [`mokosh_protocol::udp_record`] for the scheme and trust model.
+    /// [`kudel_protocol::udp_record`] for the scheme and trust model.
     pub fn with_datagram_encryption(mut self, psk: [u8; 32]) -> Self {
         self.psk = Some(psk);
         self
@@ -419,7 +419,7 @@ pub enum UdpClientError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mokosh_protocol::EnvelopeFlags;
+    use kudel_protocol::EnvelopeFlags;
 
     fn test_envelope(route_id: u16, msg_id: u64, payload: &'static [u8]) -> Envelope {
         Envelope::new_simple(
@@ -614,7 +614,7 @@ mod tests {
             routes::HELLO
         );
 
-        let make_challenge = |cookie: [u8; mokosh_protocol::UDP_ADDRESS_COOKIE_SIZE],
+        let make_challenge = |cookie: [u8; kudel_protocol::UDP_ADDRESS_COOKIE_SIZE],
                               sr: [u8; SESSION_RANDOM_SIZE]| {
             let challenge = UdpAddressChallenge {
                 cookie,
@@ -638,7 +638,7 @@ mod tests {
         server
             .send_to(
                 &make_challenge(
-                    [1u8; mokosh_protocol::UDP_ADDRESS_COOKIE_SIZE],
+                    [1u8; kudel_protocol::UDP_ADDRESS_COOKIE_SIZE],
                     [0xAA; SESSION_RANDOM_SIZE],
                 ),
                 client_addr,
@@ -658,7 +658,7 @@ mod tests {
         server
             .send_to(
                 &make_challenge(
-                    [2u8; mokosh_protocol::UDP_ADDRESS_COOKIE_SIZE],
+                    [2u8; kudel_protocol::UDP_ADDRESS_COOKIE_SIZE],
                     [0xBB; SESSION_RANDOM_SIZE],
                 ),
                 client_addr,

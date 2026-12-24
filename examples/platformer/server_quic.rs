@@ -14,16 +14,16 @@
 //! to accept players from the LAN. With a directory, the certificate is kept
 //! there and the fingerprint survives restarts.
 
-use mokosh_examples_shared::platformer::{PlatformerSimulation, PlayerInput, Simulation};
-use mokosh_protocol::compression::NoCompressor;
-use mokosh_protocol::encryption::NoEncryptor;
-use mokosh_protocol::messages::DisconnectReason;
-use mokosh_protocol::quic::QuicIdentity;
-use mokosh_protocol::{
+use kudel_examples_shared::platformer::{PlatformerSimulation, PlayerInput, Simulation};
+use kudel_protocol::compression::NoCompressor;
+use kudel_protocol::encryption::NoEncryptor;
+use kudel_protocol::messages::DisconnectReason;
+use kudel_protocol::quic::QuicIdentity;
+use kudel_protocol::{
     resume::ResumeSnapshot, CodecType, GameMessage, ReliabilityConfig, ReliabilityMode,
 };
-use mokosh_server::transport::quic::QuicServer;
-use mokosh_server::{GameEvent, Server, ServerConfig};
+use kudel_server::transport::quic::QuicServer;
+use kudel_server::{GameEvent, Server, ServerConfig};
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -139,8 +139,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             snapshot_id += 1;
                             let state = platformer_sim.snapshot();
                             let supplied = server.supply_resume_snapshot(player_id, session_id, ResumeSnapshot {
-                                snapshot_id, route_id: mokosh_examples_shared::platformer::GameState::ROUTE_ID,
-                                schema_hash: mokosh_examples_shared::platformer::GameState::SCHEMA_HASH,
+                                snapshot_id, route_id: kudel_examples_shared::platformer::GameState::ROUTE_ID,
+                                schema_hash: kudel_examples_shared::platformer::GameState::SCHEMA_HASH,
                                 codec_id: 1, payload: serde_json::to_vec(&state)?,
                             }).await;
                             // The world may outgrow the resume limit, or the player may

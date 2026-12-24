@@ -7,7 +7,7 @@ pub mod udp;
 pub mod websocket;
 
 // Re-export the Transport trait from protocol
-pub use mokosh_protocol::Transport;
+pub use kudel_protocol::Transport;
 
 pub use reliable::ReliableServerLink;
 

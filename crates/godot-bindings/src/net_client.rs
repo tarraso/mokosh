@@ -1,13 +1,13 @@
 //! NetClient GDExtension class
 //!
-//! Godot-friendly wrapper around the Mokosh Client
+//! Godot-friendly wrapper around the Kudel Client
 
 use godot::classes::{INode, Node};
 use godot::prelude::*;
-use mokosh_client::{transport::websocket::WebSocketClient, Client, ClientHandle};
-use mokosh_protocol::reliability::ReliabilityMode;
-use mokosh_protocol::Transport;
-use mokosh_protocol::{CodecType, Envelope};
+use kudel_client::{transport::websocket::WebSocketClient, Client, ClientHandle};
+use kudel_protocol::reliability::ReliabilityMode;
+use kudel_protocol::Transport;
+use kudel_protocol::{CodecType, Envelope};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -236,7 +236,7 @@ impl NetClient {
         if let Some(handle) = &self.handle {
             // Route the DISCONNECT through the client (best-effort).
             let _ = handle.disconnect(
-                mokosh_protocol::messages::DisconnectReason::ClientRequested,
+                kudel_protocol::messages::DisconnectReason::ClientRequested,
                 "Client disconnecting",
             );
         }

@@ -17,57 +17,57 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # mokosh-protocol feature combinations
-          - crate: mokosh-protocol
+          # kudel-protocol feature combinations
+          - crate: kudel-protocol
             features: ""
             name: "protocol: no features"
-          - crate: mokosh-protocol
+          - crate: kudel-protocol
             features: "compression"
             name: "protocol: compression only"
-          - crate: mokosh-protocol
+          - crate: kudel-protocol
             features: "native"
             name: "protocol: native (includes compression)"
 
-          - crate: mokosh-protocol
+          - crate: kudel-protocol
             features: "quic"
             name: "protocol: quic"
 
-          # mokosh-client feature combinations
-          - crate: mokosh-client
+          # kudel-client feature combinations
+          - crate: kudel-client
             features: ""
             name: "client: no features"
-          - crate: mokosh-client
+          - crate: kudel-client
             features: "native"
             name: "client: native"
-          - crate: mokosh-client
+          - crate: kudel-client
             features: "wasm"
             name: "client: wasm"
             target: "wasm32-unknown-unknown"
 
-          - crate: mokosh-client
+          - crate: kudel-client
             features: "quic"
             name: "client: quic"
 
-          # mokosh-server (always native)
-          - crate: mokosh-server
+          # kudel-server (always native)
+          - crate: kudel-server
             features: ""
             name: "server: default"
-          - crate: mokosh-server
+          - crate: kudel-server
             features: "quic"
             name: "server: quic"
 
-          # Root crate (mokosh) combinations
-          - crate: mokosh
+          # Root crate (kudel) combinations
+          - crate: kudel
             features: ""
             name: "root: no features"
             all_targets: true
-          - crate: mokosh
+          - crate: kudel
             features: "native"
             name: "root: native"
-          - crate: mokosh
+          - crate: kudel
             features: "quic"
             name: "root: quic"
-          - crate: mokosh
+          - crate: kudel
             features: "wasm"
             name: "root: wasm"
             target: "wasm32-unknown-unknown"
@@ -159,18 +159,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - crate: mokosh-protocol
+          - crate: kudel-protocol
             features: "native"
-          - crate: mokosh-client
+          - crate: kudel-client
             features: "native"
-          - crate: mokosh-client
+          - crate: kudel-client
             features: "wasm"
             target: "wasm32-unknown-unknown"
-          - crate: mokosh-server
+          - crate: kudel-server
             features: ""
-          - crate: mokosh
+          - crate: kudel
             features: "native"
-          - crate: mokosh
+          - crate: kudel
             features: "quic"
 
     steps:

@@ -2,7 +2,7 @@
 //!
 //! [`ReliableLink`] wraps an **unreliable** [`Transport`] (e.g. [`UdpClient`](crate::transport::udp::UdpClient))
 //! and turns it into a *reliable, ordered* one by running the pure
-//! [`ReliablePipe`](mokosh_protocol::ReliablePipe) state machine below the event loop. The [`Client`](crate::Client)
+//! [`ReliablePipe`](kudel_protocol::ReliablePipe) state machine below the event loop. The [`Client`](crate::Client)
 //! then stays reliability-agnostic: it emits `Envelope`s carrying reliability
 //! flags and receives delivered ones, never knowing whether reliability came
 //! from TCP (bare WebSocket) or from this link (UDP).
@@ -21,7 +21,7 @@
 use super::Transport;
 use crate::compat::mpsc;
 use async_trait::async_trait;
-use mokosh_protocol::{Bridge, CodecType, Envelope, PeerSet, ReliabilityConfig, ReliablePipe};
+use kudel_protocol::{Bridge, CodecType, Envelope, PeerSet, ReliabilityConfig, ReliablePipe};
 use std::time::Duration;
 
 /// Channel buffer between the decorator and the wrapped transport.
@@ -149,8 +149,8 @@ impl<T: Transport> Transport for ReliableLink<T> {
 mod tests {
     use super::*;
     use bytes::Bytes;
-    use mokosh_protocol::messages::routes;
-    use mokosh_protocol::{
+    use kudel_protocol::messages::routes;
+    use kudel_protocol::{
         ack_channel, Ack, EnvelopeFlags, ReliabilityMode, CURRENT_PROTOCOL_VERSION,
     };
     use std::sync::{Arc, Mutex};

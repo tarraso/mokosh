@@ -1,6 +1,6 @@
 use bytes::Bytes;
 use futures::StreamExt;
-use mokosh_protocol::{Envelope, SessionEnvelope, SessionId};
+use kudel_protocol::{Envelope, SessionEnvelope, SessionId};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -80,7 +80,7 @@ async fn handle_connection(
             // Handle outgoing messages to WebSocket client
             Some(envelope) = outgoing_rx.recv() => {
                 use futures::SinkExt;
-                let is_disconnect = envelope.route_id == mokosh_protocol::messages::routes::DISCONNECT;
+                let is_disconnect = envelope.route_id == kudel_protocol::messages::routes::DISCONNECT;
                 let bytes = envelope.to_bytes();
                 if let Err(e) = ws_sender.send(Message::Binary(bytes.to_vec())).await {
                     tracing::error!(peer = %peer_addr, error = %e, "Failed to send to WebSocket client");
@@ -176,8 +176,8 @@ impl WebSocketServer {
                                 }
 
                                 // Send DISCONNECT notification to Server so it can clean up session state
-                                use mokosh_protocol::messages::{routes, Disconnect, DisconnectReason};
-                                use mokosh_protocol::{CodecType, Envelope, EnvelopeFlags, CURRENT_PROTOCOL_VERSION};
+                                use kudel_protocol::messages::{routes, Disconnect, DisconnectReason};
+                                use kudel_protocol::{CodecType, Envelope, EnvelopeFlags, CURRENT_PROTOCOL_VERSION};
 
                                 let disconnect = Disconnect {
                                     reason: DisconnectReason::ClientRequested,
@@ -252,7 +252,7 @@ pub enum WebSocketServerError {
 mod tests {
     use super::*;
     use bytes::Bytes;
-    use mokosh_protocol::EnvelopeFlags;
+    use kudel_protocol::EnvelopeFlags;
     use tokio_tungstenite::connect_async;
 
     #[tokio::test]

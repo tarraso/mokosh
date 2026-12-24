@@ -7,13 +7,13 @@ use crate::transport::udp::UdpClientError;
 use crate::transport::Transport;
 use crate::{Client, ClientError, ClientExit, ClientHandle};
 use bytes::Bytes;
-use mokosh_protocol::compression::Compressor;
-use mokosh_protocol::encryption::Encryptor;
-use mokosh_protocol::messages::{
+use kudel_protocol::compression::Compressor;
+use kudel_protocol::encryption::Encryptor;
+use kudel_protocol::messages::{
     routes, Disconnect, DisconnectReason, ErrorReason, HelloError, HelloOk,
 };
-use mokosh_protocol::{resume::*, PlayerId, SessionId};
-use mokosh_protocol::{
+use kudel_protocol::{resume::*, PlayerId, SessionId};
+use kudel_protocol::{
     CodecType, Envelope, EnvelopeFlags, ReliabilityMode, CURRENT_PROTOCOL_VERSION,
 };
 use std::sync::{Arc, Mutex};
@@ -266,7 +266,7 @@ impl ReconnectHandle {
         Ok(())
     }
 
-    pub fn send_message<T: mokosh_protocol::GameMessage + serde::Serialize>(
+    pub fn send_message<T: kudel_protocol::GameMessage + serde::Serialize>(
         &self,
         codec: CodecType,
         message: &T,
@@ -811,8 +811,8 @@ mod tests {
                     ..Default::default()
                 },
                 None,
-                mokosh_protocol::compression::NoCompressor,
-                mokosh_protocol::encryption::NoEncryptor,
+                kudel_protocol::compression::NoCompressor,
+                kudel_protocol::encryption::NoEncryptor,
                 None,
             );
             (
@@ -1225,7 +1225,7 @@ mod tests {
                 Client::new(incoming, outgoing),
                 crate::transport::ReliableLink::new(
                     crate::transport::udp::UdpClient::new("127.0.0.1:1").require_encryption(true),
-                    mokosh_protocol::ReliabilityConfig::default(),
+                    kudel_protocol::ReliabilityConfig::default(),
                 ),
             )
         })

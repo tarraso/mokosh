@@ -1,6 +1,6 @@
-//! # Mokosh Protocol
+//! # Kudel Protocol
 //!
-//! Core protocol definitions for Mokosh networking library.
+//! Core protocol definitions for Kudel networking library.
 //!
 //! This crate provides:
 //! - `Envelope`: The wire format for all network messages
@@ -13,7 +13,7 @@
 //! ## Example
 //!
 //! ```
-//! use mokosh_protocol::{Envelope, EnvelopeFlags};
+//! use kudel_protocol::{Envelope, EnvelopeFlags};
 //! use bytes::Bytes;
 //!
 //! // Create an envelope
@@ -101,7 +101,7 @@ pub use resume::PlayerId;
 /// # Example
 ///
 /// ```
-/// use mokosh_protocol::{SessionEnvelope, Envelope, EnvelopeFlags};
+/// use kudel_protocol::{SessionEnvelope, Envelope, EnvelopeFlags};
 /// use bytes::Bytes;
 /// use uuid::Uuid;
 ///

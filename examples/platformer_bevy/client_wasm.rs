@@ -12,7 +12,7 @@
 mod network;
 
 use bevy::prelude::*;
-use mokosh_examples_shared::platformer::{PlayerInput, GROUND_Y};
+use kudel_examples_shared::platformer::{PlayerInput, GROUND_Y};
 use std::collections::HashMap;
 use wasm_bindgen::prelude::*;
 

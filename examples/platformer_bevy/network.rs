@@ -6,10 +6,10 @@
 use bevy::prelude::*;
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
-use mokosh_client::mpsc;
-use mokosh_client::transport::browser_websocket::BrowserWebSocketClient;
-use mokosh_examples_shared::platformer::{GameState, PlayerInput};
-use mokosh_protocol::{
+use kudel_client::mpsc;
+use kudel_client::transport::browser_websocket::BrowserWebSocketClient;
+use kudel_examples_shared::platformer::{GameState, PlayerInput};
+use kudel_protocol::{
     messages::{routes, Hello, HelloOk},
     Envelope, EnvelopeFlags, GameMessage, Transport, CURRENT_PROTOCOL_VERSION,
 };

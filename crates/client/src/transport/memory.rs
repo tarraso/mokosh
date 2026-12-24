@@ -9,7 +9,7 @@
 use super::Transport;
 use crate::compat::mpsc;
 use async_trait::async_trait;
-use mokosh_protocol::Envelope;
+use kudel_protocol::Envelope;
 
 /// In-memory client transport that communicates via channels
 ///
@@ -21,7 +21,7 @@ use mokosh_protocol::Envelope;
 /// ```no_run
 /// # #[cfg(feature = "native")]
 /// # fn native_example() {
-/// use mokosh_client::transport::memory::MemoryTransport;
+/// use kudel_client::transport::memory::MemoryTransport;
 /// use tokio::sync::mpsc;
 ///
 /// let (to_peer_tx, to_peer_rx) = mpsc::channel(100);
@@ -62,7 +62,7 @@ impl MemoryTransport {
     /// # Example
     ///
     /// ```
-    /// use mokosh_client::transport::memory::MemoryTransport;
+    /// use kudel_client::transport::memory::MemoryTransport;
     ///
     /// let (client_transport, server_transport) = MemoryTransport::create_pair(100);
     /// ```
@@ -168,7 +168,7 @@ pub enum MemoryTransportError {
 mod tests {
     use super::*;
     use bytes::Bytes;
-    use mokosh_protocol::EnvelopeFlags;
+    use kudel_protocol::EnvelopeFlags;
 
     #[tokio::test]
     async fn test_memory_transport_sends_to_peer() {

@@ -1,7 +1,7 @@
 extends Node
 
 ## Platformer NetClient Wrapper
-## Uses Mokosh NetClient GDExtension to connect to server
+## Uses Kudel NetClient GDExtension to connect to server
 
 signal connected_to_server
 signal disconnected_from_server

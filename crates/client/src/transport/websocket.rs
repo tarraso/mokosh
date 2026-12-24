@@ -3,7 +3,7 @@ use crate::compat::mpsc;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
-use mokosh_protocol::Envelope;
+use kudel_protocol::Envelope;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 /// WebSocket client that connects to a server and bridges envelope channels
@@ -103,7 +103,7 @@ pub enum WebSocketClientError {
 mod tests {
     use super::*;
     use bytes::Bytes;
-    use mokosh_protocol::EnvelopeFlags;
+    use kudel_protocol::EnvelopeFlags;
     use std::net::SocketAddr;
     use tokio::net::TcpListener;
     use tokio_tungstenite::accept_async;

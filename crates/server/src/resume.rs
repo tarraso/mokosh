@@ -1,5 +1,5 @@
 //! In-memory guest ownership. A transport UUID is never a player identity.
-use mokosh_protocol::{resume::*, SessionId};
+use kudel_protocol::{resume::*, SessionId};
 use std::{
     collections::HashMap,
     time::{Duration, Instant},

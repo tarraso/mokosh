@@ -3,7 +3,7 @@
 //! Goal: Verify 86% bandwidth reduction (Postcard vs JSON)
 
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
-use mokosh_protocol::CodecType;
+use kudel_protocol::CodecType;
 use serde::{Deserialize, Serialize};
 
 /// Test message structure

@@ -5,9 +5,9 @@
 //!
 //! This module is WASM-compatible and can be used by native and web clients.
 
-use mokosh_protocol::PlayerId;
-use mokosh_protocol_derive::GameMessage;
-pub use mokosh_simulation::Simulation;
+use kudel_protocol::PlayerId;
+use kudel_protocol_derive::GameMessage;
+pub use kudel_simulation::Simulation;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 

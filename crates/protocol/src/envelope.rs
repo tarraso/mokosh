@@ -26,7 +26,7 @@ bitflags! {
     }
 }
 
-/// Network message envelope for Mokosh protocol
+/// Network message envelope for Kudel protocol
 ///
 /// The Envelope wraps all network messages and provides:
 /// - Protocol version negotiation

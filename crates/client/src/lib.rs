@@ -1,16 +1,16 @@
 #![cfg_attr(not(any(feature = "native", feature = "wasm")), allow(dead_code))]
 
-//! # Mokosh Client
+//! # Kudel Client
 //!
-//! Client-side event loop for Mokosh protocol.
+//! Client-side event loop for Kudel protocol.
 //!
 //! ## Example
 //!
 //! ```no_run
 //! # #[cfg(feature = "native")]
 //! # mod native {
-//! use mokosh_client::Client;
-//! use mokosh_client::mpsc;
+//! use kudel_client::Client;
+//! use kudel_client::mpsc;
 //!
 //! #[tokio::main]
 //! async fn main() {
@@ -35,8 +35,8 @@ pub use compat::mpsc;
 #[cfg(not(all(feature = "native", not(feature = "wasm"))))]
 use instant::Instant;
 #[cfg(any(feature = "native", feature = "wasm"))]
-use mokosh_protocol::messages::GAME_MESSAGES_START;
-use mokosh_protocol::{
+use kudel_protocol::messages::GAME_MESSAGES_START;
+use kudel_protocol::{
     compression::{Compressor, NoCompressor},
     encryption::{Encryptor, NoEncryptor},
     messages::{
@@ -174,7 +174,7 @@ impl ClientHandle {
 
     /// Queues a typed game message, serializing it with `codec` (use the same
     /// codec the client was configured with). See [`send_encoded`](Self::send_encoded).
-    pub fn send_message<T: mokosh_protocol::GameMessage + serde::Serialize>(
+    pub fn send_message<T: kudel_protocol::GameMessage + serde::Serialize>(
         &self,
         codec: CodecType,
         message: &T,
@@ -524,7 +524,7 @@ where
     /// ```no_run
     /// # #[cfg(feature = "native")]
     /// # mod native {
-    /// # use mokosh_client::{Client, mpsc};
+    /// # use kudel_client::{Client, mpsc};
     /// # #[tokio::main]
     /// # async fn main() {
     /// # let (_incoming_tx, incoming_rx) = mpsc::channel(100);
@@ -1042,8 +1042,8 @@ where
     /// ```no_run
     /// # #[cfg(feature = "native")]
     /// # mod native {
-    /// use mokosh_client::Client;
-    /// use mokosh_protocol::GameMessage;
+    /// use kudel_client::Client;
+    /// use kudel_protocol::GameMessage;
     /// use serde::{Serialize, Deserialize};
     /// use tokio::sync::mpsc;
     ///
@@ -1078,7 +1078,7 @@ where
     /// - Schema hash is automatically set from `T::SCHEMA_HASH`
     /// - Message is serialized with the correct game codec
     /// - Message ID is auto-incremented
-    pub async fn send_message<T: mokosh_protocol::GameMessage>(
+    pub async fn send_message<T: kudel_protocol::GameMessage>(
         &mut self,
         message: T,
     ) -> Result<(), ClientError> {
@@ -1095,7 +1095,7 @@ where
     ///
     /// For reliable modes (with reliability enabled), the message is tracked for
     /// retransmission until acknowledged or until `ttl` elapses.
-    pub async fn send_message_with<T: mokosh_protocol::GameMessage>(
+    pub async fn send_message_with<T: kudel_protocol::GameMessage>(
         &mut self,
         message: T,
         mode: ReliabilityMode,
@@ -1140,8 +1140,8 @@ where
 
         // Reliability mode bits + compression/encryption bits.
         let mut flags = mode.to_flags();
-        use mokosh_protocol::compression::CompressionType;
-        use mokosh_protocol::encryption::EncryptionType;
+        use kudel_protocol::compression::CompressionType;
+        use kudel_protocol::encryption::EncryptionType;
         if !matches!(self.compressor.compression_type(), CompressionType::None) {
             flags |= EnvelopeFlags::COMPRESSED;
         }
@@ -1181,7 +1181,7 @@ where
     }
 
     /// Sends a game message with guaranteed, ordered delivery (default TTL).
-    pub async fn send_reliable<T: mokosh_protocol::GameMessage>(
+    pub async fn send_reliable<T: kudel_protocol::GameMessage>(
         &mut self,
         message: T,
     ) -> Result<(), ClientError> {
@@ -1191,7 +1191,7 @@ where
     }
 
     /// Sends a game message fire-and-forget (no ACK, may be lost).
-    pub async fn send_unreliable<T: mokosh_protocol::GameMessage>(
+    pub async fn send_unreliable<T: kudel_protocol::GameMessage>(
         &mut self,
         message: T,
     ) -> Result<(), ClientError> {
@@ -1306,7 +1306,7 @@ pub enum ClientError {
 mod tests {
     use super::*;
     use bytes::Bytes;
-    use mokosh_protocol::EnvelopeFlags;
+    use kudel_protocol::EnvelopeFlags;
 
     #[tokio::test]
     async fn test_client_send() {
@@ -1373,7 +1373,7 @@ mod featureless_tests {
     use super::*;
     use bytes::Bytes;
     use futures::{executor::block_on, StreamExt};
-    use mokosh_protocol::EnvelopeFlags;
+    use kudel_protocol::EnvelopeFlags;
 
     #[test]
     fn test_featureless_client_send() {
