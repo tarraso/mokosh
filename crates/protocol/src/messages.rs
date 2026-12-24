@@ -52,6 +52,11 @@ pub mod routes {
     /// (`GameEvent::MessageDropped` / client `dropped_tx`). Never sent on the wire.
     pub const MESSAGE_DROPPED: u16 = 41;
 
+    /// SKIP (bidirectional): the sender gave up on the reliable game message whose
+    /// sequence number is in `msg_id`. Has no payload, is acknowledged like the
+    /// message itself and never reaches the event loop.
+    pub const SKIP: u16 = 44;
+
     /// UDP transport challenge used to validate a peer's return path before
     /// allocating a session. Handled below the protocol event loops.
     pub const UDP_ADDRESS_CHALLENGE: u16 = 42;
@@ -163,6 +168,34 @@ pub enum ErrorReason {
 
     /// Client and server disagree on whether the reliability layer is enabled
     ReliabilityMismatch,
+
+    /// The game does not let this player in (since v2.1)
+    Refused,
+}
+
+/// First version whose clients know every reason below. A client that cannot read
+/// a reason takes it for a lost connection and may reconnect forever.
+const ALL_REASONS: u16 = 0x0201;
+
+impl ErrorReason {
+    /// The closest reason a client of this version can read. It must not be one
+    /// that invites the client to try again.
+    pub fn for_client(self, protocol_version: u16) -> Self {
+        match self {
+            Self::Refused if protocol_version < ALL_REASONS => Self::VersionMismatch,
+            reason => reason,
+        }
+    }
+}
+
+impl DisconnectReason {
+    /// The closest reason a client of this version can read.
+    pub fn for_client(self, protocol_version: u16) -> Self {
+        match self {
+            Self::Replaced if protocol_version < ALL_REASONS => Self::ClientRequested,
+            reason => reason,
+        }
+    }
 }
 
 impl std::fmt::Display for ErrorReason {
@@ -173,6 +206,7 @@ impl std::fmt::Display for ErrorReason {
             ErrorReason::ServerFull => write!(f, "ServerFull"),
             ErrorReason::Maintenance => write!(f, "Maintenance"),
             ErrorReason::ReliabilityMismatch => write!(f, "ReliabilityMismatch"),
+            ErrorReason::Refused => write!(f, "Refused"),
         }
     }
 }
@@ -251,6 +285,9 @@ pub enum DisconnectReason {
 
     /// Peer fell too far behind on acknowledgements (send window exceeded)
     Overloaded,
+
+    /// The same player connected again; the newer connection stays (since v2.1)
+    Replaced,
 }
 
 impl std::fmt::Display for DisconnectReason {
@@ -266,6 +303,7 @@ impl std::fmt::Display for DisconnectReason {
             DisconnectReason::MessageTooOld => write!(f, "MessageTooOld"),
             DisconnectReason::ProtocolViolation => write!(f, "ProtocolViolation"),
             DisconnectReason::Overloaded => write!(f, "Overloaded"),
+            DisconnectReason::Replaced => write!(f, "Replaced"),
         }
     }
 }

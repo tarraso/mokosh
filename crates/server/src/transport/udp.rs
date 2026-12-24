@@ -20,27 +20,29 @@
 //! - **Address validation.** The cookie exchange is mandatory and adds one RTT
 //!   to a new UDP connection. Custom clients must implement the validation
 //!   routes; Kudel's `UdpClient` handles them automatically.
-//! - **Session cleanup.** Since there is no connection-close event, the
-//!   address/session mapping is removed when a DISCONNECT envelope flows in
-//!   either direction. The server's keepalive/timeout logic emits an outbound
-//!   DISCONNECT so dead peers are also reaped from these transport maps.
+//! - **Session cleanup.** UDP has no connection-close event, so this transport
+//!   never reports `Closed`. The server notices that a client left (DISCONNECT) or
+//!   went silent (timeout) and answers with `Close`, which removes the mapping.
 
 use super::admission::SessionAdmissionLimiter;
 #[cfg(test)]
 use super::admission::{source_network, TokenBucket};
+use super::ServerTransport;
+use async_trait::async_trait;
 use bytes::Bytes;
 use kudel_protocol::messages::routes;
 use kudel_protocol::{
-    BootstrapRecords, Envelope, EnvelopeFlags, RecordKey, Role, SessionEnvelope, SessionId,
-    SessionRecords, UdpAddressChallenge, UdpAddressResponse, EPOCH_BOOTSTRAP, EPOCH_SESSION,
-    SESSION_RANDOM_SIZE, UDP_ADDRESS_COOKIE_SIZE,
+    BootstrapRecords, Envelope, EnvelopeFlags, PeerIdentity, RecordKey, ReliabilitySupport, Role,
+    SessionEnvelope, SessionId, SessionRecords, TransportCommand, TransportEvent,
+    UdpAddressChallenge, UdpAddressResponse, EPOCH_BOOTSTRAP, EPOCH_SESSION, SESSION_RANDOM_SIZE,
+    UDP_ADDRESS_COOKIE_SIZE,
 };
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 /// Maximum size of a single inbound UDP datagram (64 KiB).
 const MAX_DATAGRAM_SIZE: usize = 65_535;
@@ -218,6 +220,7 @@ pub struct UdpServer {
     address_validation: UdpAddressValidationConfig,
     psk: Option<[u8; 32]>,
     require_encryption: bool,
+    ready: Option<oneshot::Sender<SocketAddr>>,
 }
 
 impl UdpServer {
@@ -230,7 +233,15 @@ impl UdpServer {
             address_validation: UdpAddressValidationConfig::default(),
             psk: None,
             require_encryption: true,
+            ready: None,
         }
+    }
+
+    /// Reports the actual address once the socket is bound. If the server cannot
+    /// start, the sender is dropped.
+    pub fn with_ready(mut self, ready: oneshot::Sender<SocketAddr>) -> Self {
+        self.ready = Some(ready);
+        self
     }
 
     /// Overrides the per-source admission limit for new UDP sessions.
@@ -268,6 +279,11 @@ impl UdpServer {
         self.require_encryption = required;
         self
     }
+}
+
+#[async_trait]
+impl ServerTransport for UdpServer {
+    type Error = UdpServerError;
 
     /// Runs the UDP server with multi-client session routing.
     ///
@@ -275,16 +291,10 @@ impl UdpServer {
     /// datagrams are decoded into [`Envelope`]s, tagged with their session id
     /// and forwarded on `incoming_tx`. Outbound [`SessionEnvelope`]s received on
     /// `outgoing_rx` are encoded and sent to the peer that owns the session.
-    ///
-    /// # Arguments
-    /// * `incoming_tx` - Channel to send received session envelopes to the event loop
-    /// * `outgoing_rx` - Channel to receive session envelopes from the event loop
-    /// * `ready_tx` - Optional one-shot fired once the socket is bound and ready
-    pub async fn run(
+    async fn run(
         self,
-        incoming_tx: mpsc::Sender<SessionEnvelope>,
-        mut outgoing_rx: mpsc::Receiver<SessionEnvelope>,
-        ready_tx: Option<tokio::sync::oneshot::Sender<()>>,
+        incoming_tx: mpsc::Sender<TransportEvent>,
+        mut outgoing_rx: mpsc::Receiver<TransportCommand>,
     ) -> Result<(), UdpServerError> {
         if self.require_encryption && self.psk.is_none() {
             return Err(UdpServerError::EncryptionRequired);
@@ -316,8 +326,8 @@ impl UdpServer {
         tracing::info!(addr = %self.addr, "UDP server listening");
 
         // Signal that the server is ready to receive datagrams.
-        if let Some(tx) = ready_tx {
-            let _ = tx.send(());
+        if let Some(tx) = self.ready {
+            let _ = tx.send(socket.local_addr().unwrap_or(self.addr));
         }
 
         // Bidirectional mapping between peer addresses and synthesized sessions.
@@ -335,11 +345,13 @@ impl UdpServer {
         let cookie_lifetime = self.address_validation.cookie_lifetime;
 
         let mut buf = vec![0u8; MAX_DATAGRAM_SIZE];
+        // Once the server is gone, only its last messages are left to send.
+        let mut server_gone = false;
 
         loop {
             tokio::select! {
                 // Inbound datagram from a peer.
-                recv_result = socket.recv_from(&mut buf) => {
+                recv_result = socket.recv_from(&mut buf), if !server_gone => {
                     match recv_result {
                         Ok((len, peer_addr)) => {
                             // Authenticate + decrypt the whole datagram first. Anything
@@ -608,22 +620,25 @@ impl UdpServer {
                                     session = %session_id,
                                     "New UDP connection"
                                 );
+                                let opened = TransportEvent::Opened {
+                                    session_id,
+                                    identity: PeerIdentity::Anonymous,
+                                    reliability: ReliabilitySupport::Off,
+                                };
+                                if incoming_tx.send(opened).await.is_err() {
+                                    server_gone = true;
+                                    continue;
+                                }
                                 (session_id, response.hello)
                             };
 
-                            let is_disconnect = envelope.route_id == routes::DISCONNECT;
-
-                            if let Err(e) = incoming_tx.send(SessionEnvelope { session_id, envelope, protected: bootstrap.is_some() && !from_bootstrap }).await {
-                                tracing::error!(error = %e, "Failed to send envelope to event loop");
-                                break;
-                            }
-
-                            // Peer asked to disconnect: forget the mapping.
-                            if is_disconnect {
-                                addr_to_session.remove(&peer_addr);
-                                session_to_addr.remove(&session_id);
-                                session_records.remove(&session_id);
-                                tracing::debug!(session = %session_id, "Removed session on client DISCONNECT");
+                            let message = SessionEnvelope {
+                                session_id,
+                                envelope,
+                                protected: bootstrap.is_some() && !from_bootstrap,
+                            };
+                            if incoming_tx.send(TransportEvent::Message(message)).await.is_err() {
+                                server_gone = true;
                             }
                         }
                         Err(e) => {
@@ -633,9 +648,19 @@ impl UdpServer {
                 }
 
                 // Outbound envelope from the event loop.
-                Some(session_envelope) = outgoing_rx.recv() => {
-                    let session_id = session_envelope.session_id;
-                    let envelope = session_envelope.envelope;
+                command = outgoing_rx.recv() => {
+                    let SessionEnvelope { session_id, envelope, .. } = match command {
+                        // Everything queued has been sent.
+                        None => break,
+                        Some(TransportCommand::Send(message)) => message,
+                        Some(TransportCommand::Close(session_id)) => {
+                            if let Some(addr) = session_to_addr.remove(&session_id) {
+                                addr_to_session.remove(&addr);
+                            }
+                            session_records.remove(&session_id);
+                            continue;
+                        }
+                    };
 
                     let Some(&peer_addr) = session_to_addr.get(&session_id) else {
                         tracing::warn!(
@@ -646,7 +671,6 @@ impl UdpServer {
                         continue;
                     };
 
-                    let is_disconnect = envelope.route_id == routes::DISCONNECT;
                     // Seal outbound with the per-session key (epoch 1). If encryption is
                     // on but the session has no record state, drop rather than leak plaintext.
                     let wire = match bootstrap.as_ref() {
@@ -673,20 +697,6 @@ impl UdpServer {
                             tracing::error!(peer = %peer_addr, error = %e, "Failed to send to UDP peer");
                         }
                     }
-
-                    // Server closed the session: forget the mapping.
-                    if is_disconnect {
-                        if let Some(addr) = session_to_addr.remove(&session_id) {
-                            addr_to_session.remove(&addr);
-                        }
-                        session_records.remove(&session_id);
-                        tracing::debug!(session = %session_id, "Removed session on server DISCONNECT");
-                    }
-                }
-
-                else => {
-                    tracing::debug!("UDP server shutting down");
-                    break;
                 }
             }
         }
@@ -714,6 +724,7 @@ pub enum UdpServerError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::{CommandTx, EventRx};
     use kudel_protocol::{EnvelopeFlags, UdpAddressResponse};
     use tokio::time::timeout;
 
@@ -733,21 +744,13 @@ mod tests {
         test_envelope(routes::HELLO, 1, b"{}")
     }
 
-    async fn spawn_server() -> (
-        SocketAddr,
-        mpsc::Receiver<SessionEnvelope>,
-        mpsc::Sender<SessionEnvelope>,
-    ) {
+    async fn spawn_server() -> (SocketAddr, EventRx, CommandTx) {
         spawn_server_with_config(UdpSessionRateLimitConfig::default()).await
     }
 
     async fn spawn_server_with_config(
         config: UdpSessionRateLimitConfig,
-    ) -> (
-        SocketAddr,
-        mpsc::Receiver<SessionEnvelope>,
-        mpsc::Sender<SessionEnvelope>,
-    ) {
+    ) -> (SocketAddr, EventRx, CommandTx) {
         let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let (incoming_tx, incoming_rx) = mpsc::channel(16);
         let (outgoing_tx, outgoing_rx) = mpsc::channel(16);
@@ -763,11 +766,14 @@ mod tests {
             .require_encryption(false)
             .with_session_rate_limit(config);
         tokio::spawn(async move {
-            let _ = server.run(incoming_tx, outgoing_rx, Some(ready_tx)).await;
+            let _ = server
+                .with_ready(ready_tx)
+                .run(incoming_tx, outgoing_rx)
+                .await;
         });
         ready_rx.await.unwrap();
 
-        (bound_addr, incoming_rx, outgoing_tx)
+        (bound_addr, EventRx(incoming_rx), CommandTx(outgoing_tx))
     }
 
     async fn connect_client(server_addr: SocketAddr) -> UdpSocket {
@@ -776,10 +782,7 @@ mod tests {
         client
     }
 
-    async fn establish(
-        client: &UdpSocket,
-        incoming_rx: &mut mpsc::Receiver<SessionEnvelope>,
-    ) -> SessionEnvelope {
+    async fn establish(client: &UdpSocket, incoming_rx: &mut EventRx) -> SessionEnvelope {
         let hello = hello_envelope();
         let challenge = request_challenge(client, &hello).await;
         send_address_response(client, challenge.cookie, hello).await;
@@ -1131,6 +1134,7 @@ mod tests {
             ))
             .await
             .unwrap();
+        outgoing_tx.close(first_session).await;
         let mut buf = vec![0u8; MAX_DATAGRAM_SIZE];
         timeout(Duration::from_secs(1), first.recv(&mut buf))
             .await
@@ -1147,13 +1151,7 @@ mod tests {
 
     const TEST_PSK: [u8; 32] = [0x11; 32];
 
-    async fn spawn_sealed_server(
-        psk: [u8; 32],
-    ) -> (
-        SocketAddr,
-        mpsc::Receiver<SessionEnvelope>,
-        mpsc::Sender<SessionEnvelope>,
-    ) {
+    async fn spawn_sealed_server(psk: [u8; 32]) -> (SocketAddr, EventRx, CommandTx) {
         let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let (incoming_tx, incoming_rx) = mpsc::channel(16);
         let (outgoing_tx, outgoing_rx) = mpsc::channel(16);
@@ -1167,11 +1165,14 @@ mod tests {
             .with_datagram_encryption(psk)
             .require_encryption(true);
         tokio::spawn(async move {
-            let _ = server.run(incoming_tx, outgoing_rx, Some(ready_tx)).await;
+            let _ = server
+                .with_ready(ready_tx)
+                .run(incoming_tx, outgoing_rx)
+                .await;
         });
         ready_rx.await.unwrap();
 
-        (bound_addr, incoming_rx, outgoing_tx)
+        (bound_addr, EventRx(incoming_rx), CommandTx(outgoing_tx))
     }
 
     /// A minimal encrypted client built on the same record types as `UdpClient`,
@@ -1203,10 +1204,7 @@ mod tests {
 
         /// Runs the sealed HELLO → CHALLENGE → RESPONSE handshake, derives session
         /// keys, and returns the `SessionId` the server assigned.
-        async fn handshake(
-            &mut self,
-            incoming_rx: &mut mpsc::Receiver<SessionEnvelope>,
-        ) -> SessionId {
+        async fn handshake(&mut self, incoming_rx: &mut EventRx) -> SessionId {
             let hello = hello_envelope();
             let hello_wire = self.bootstrap.seal(&hello.to_bytes()).unwrap();
             self.socket.send(&hello_wire).await.unwrap();
@@ -1372,7 +1370,7 @@ mod tests {
     /// reconnects must NOT tear down the new session (new per-session keys).
     #[tokio::test]
     async fn stale_disconnect_cannot_kill_reconnected_session() {
-        let (server_addr, mut incoming_rx, _outgoing_tx) = spawn_sealed_server(TEST_PSK).await;
+        let (server_addr, mut incoming_rx, outgoing_tx) = spawn_sealed_server(TEST_PSK).await;
         let mut peer = SealedPeer::connect(server_addr, TEST_PSK).await;
         let sid1 = peer.handshake(&mut incoming_rx).await;
 
@@ -1385,6 +1383,9 @@ mod tests {
             .unwrap();
         assert_eq!(delivered.session_id, sid1);
         assert_eq!(delivered.envelope.route_id, routes::DISCONNECT);
+        // The server answers a DISCONNECT with `Close`.
+        outgoing_tx.close(sid1).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
 
         // Reconnect on the SAME socket → new session, new keys.
         let sid2 = peer.handshake(&mut incoming_rx).await;
@@ -1434,7 +1435,7 @@ mod tests {
     /// single-use.
     #[tokio::test]
     async fn replayed_handshake_cannot_resurrect_session() {
-        let (server_addr, mut incoming_rx, _outgoing_tx) = spawn_sealed_server(TEST_PSK).await;
+        let (server_addr, mut incoming_rx, outgoing_tx) = spawn_sealed_server(TEST_PSK).await;
         let mut peer = SealedPeer::connect(server_addr, TEST_PSK).await;
         let sid1 = peer.handshake(&mut incoming_rx).await;
         let captured_response = peer.last_response_wire.clone().unwrap();
@@ -1450,6 +1451,9 @@ mod tests {
             .unwrap();
         assert_eq!(disc.session_id, sid1);
         assert_eq!(disc.envelope.route_id, routes::DISCONNECT);
+        // The server answers a DISCONNECT with `Close`.
+        outgoing_tx.close(sid1).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
 
         // Replay the captured RESPONSE: the cookie is already consumed → no new session.
         peer.socket.send(&captured_response).await.unwrap();
@@ -1499,7 +1503,7 @@ mod tests {
         let (_outgoing_tx, outgoing_rx) = mpsc::channel(1);
 
         let server = UdpServer::new(addr);
-        let result = server.run(incoming_tx, outgoing_rx, None).await;
+        let result = server.run(incoming_tx, outgoing_rx).await;
         assert!(matches!(result, Err(UdpServerError::EncryptionRequired)));
     }
 }

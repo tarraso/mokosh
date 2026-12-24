@@ -73,8 +73,9 @@ The handle also sends messages, and `take_messages()` returns the received ones.
 ## Limitations
 
 - `wss://` does not work in the native WebSocket client yet. It works in browsers.
-- Credentials cannot be sent once the event loop is running, so `authenticate` is not usable in practice.
-- Keepalive and timeouts do not run in browsers.
+- Wait for `ClientHandle::authenticate` before sending game messages; earlier ones are lost if the server requires a login.
+- `ReconnectingClient` cannot log in yet.
+- In browsers, a burst of messages can overflow the queue, and some are lost.
 
 ## License
 

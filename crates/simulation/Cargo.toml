@@ -10,8 +10,8 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
-kudel-protocol = { version = "0.1.0", path = "../protocol", default-features = false }
-kudel-protocol-derive = { version = "0.1.0", path = "../protocol-derive" }
+kudel-protocol = { version = "0.2.0", path = "../protocol", default-features = false }
+kudel-protocol-derive = { version = "0.2.0", path = "../protocol-derive" }
 serde = { workspace = true }
 thiserror.workspace = true
 tracing.workspace = true

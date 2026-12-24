@@ -14,7 +14,7 @@ default-members = ["."]
 [package]
 name = "kudel"
 description = "Networking library for multiplayer games with an authoritative server"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/tarraso/kudel"
@@ -34,10 +34,10 @@ wasm = ["kudel-client/wasm"]
 quic = ["native", "kudel-protocol/quic", "kudel-client/quic", "kudel-server/quic"]
 
 [dependencies]
-kudel-protocol = { version = "0.1.0", path = "crates/protocol", default-features = false }
-kudel-server = { version = "0.1.0", path = "crates/server", optional = true }
-kudel-client = { version = "0.1.0", path = "crates/client", default-features = false }
-kudel-simulation = { version = "0.1.0", path = "crates/simulation", optional = true }
+kudel-protocol = { version = "0.2.0", path = "crates/protocol", default-features = false }
+kudel-server = { version = "0.2.0", path = "crates/server", optional = true }
+kudel-client = { version = "0.2.0", path = "crates/client", default-features = false }
+kudel-simulation = { version = "0.2.0", path = "crates/simulation", optional = true }
 tokio = { workspace = true, default-features = false, features = ["sync", "macros"] }
 bytes = { workspace = true }
 tokio-tungstenite = { workspace = true, optional = true }
@@ -190,6 +190,11 @@ path = "tests/quic_test.rs"
 required-features = ["quic"]
 
 [[test]]
+name = "mux_test"
+path = "tests/mux_test.rs"
+required-features = ["native"]
+
+[[test]]
 name = "udp_reliability_test"
 path = "tests/udp_reliability_test.rs"
 required-features = ["native"]
@@ -212,7 +217,7 @@ harness = false
 required-features = ["native"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/tarraso/kudel"

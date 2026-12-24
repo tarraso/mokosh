@@ -21,11 +21,16 @@
 use super::Transport;
 use crate::compat::mpsc;
 use async_trait::async_trait;
-use kudel_protocol::{Bridge, CodecType, Envelope, PeerSet, ReliabilityConfig, ReliablePipe};
+use kudel_protocol::{
+    Bridge, CloseReason, CodecType, Envelope, PeerSet, ReliabilityConfig, ReliablePipe,
+};
 use std::time::Duration;
 
 /// Channel buffer between the decorator and the wrapped transport.
 const LINK_BUFFER: usize = 256;
+
+/// Time the application has to take the last messages of a finished transport.
+const DRAIN_GRACE: Duration = Duration::from_secs(1);
 
 /// Wraps an unreliable [`Transport`] with the reliability layer (ACK +
 /// retransmit + ordering + per-mode TTL), presenting a reliable `Transport`.
@@ -78,17 +83,24 @@ impl SinglePeer {
 }
 
 impl PeerSet for SinglePeer {
-    type Msg = Envelope;
+    type In = Envelope;
+    type Out = Envelope;
     type Key = ();
 
-    fn split(msg: Envelope) -> ((), Envelope) {
-        ((), msg)
+    fn split_in(&mut self, env: Envelope) -> Result<((), Envelope), Envelope> {
+        Ok(((), env))
     }
-    fn join(_key: (), env: Envelope) -> Envelope {
+    fn split_out(&mut self, env: Envelope) -> Result<((), Envelope), Envelope> {
+        Ok(((), env))
+    }
+    fn join_in(_key: (), env: Envelope) -> Envelope {
         env
     }
-    fn pipe_mut(&mut self, _key: ()) -> &mut ReliablePipe {
-        &mut self.pipe
+    fn join_out(_key: (), env: Envelope) -> Envelope {
+        env
+    }
+    fn pipe_mut(&mut self, _key: ()) -> Option<&mut ReliablePipe> {
+        Some(&mut self.pipe)
     }
     fn remove(&mut self, _key: ()) {}
     fn for_each_pipe(&mut self, mut f: impl FnMut((), &mut ReliablePipe)) {
@@ -102,6 +114,10 @@ impl<T: Transport> Transport for ReliableLink<T> {
         self.inner.protected()
     }
     type Error = T::Error;
+
+    fn close_reason(error: &Self::Error) -> CloseReason {
+        T::close_reason(error)
+    }
 
     async fn run(
         self,
@@ -133,7 +149,11 @@ impl<T: Transport> Transport for ReliableLink<T> {
         tokio::pin!(network, bridge);
         tokio::select! {
             biased;
-            result = &mut network => result,
+            result = &mut network => {
+                // Pass on what arrived before the end: often a DISCONNECT that says why.
+                let _ = tokio::time::timeout(DRAIN_GRACE, bridge).await;
+                result
+            }
             _ = &mut bridge => {
                 // Give the transport a bounded chance to drain the final DISCONNECT.
                 match tokio::time::timeout(Duration::from_millis(100), &mut network).await {

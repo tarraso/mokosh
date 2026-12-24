@@ -17,11 +17,12 @@ use kudel_protocol::messages::{
 };
 use kudel_protocol::{
     CodecType, Envelope, EnvelopeFlags, ReliabilityConfig, ReliabilityMode, SessionEnvelope,
-    SessionId, UdpAddressChallenge, UdpAddressResponse, CURRENT_PROTOCOL_VERSION,
+    SessionId, TransportCommand, UdpAddressChallenge, UdpAddressResponse, CURRENT_PROTOCOL_VERSION,
 };
 use kudel_protocol_derive::GameMessage;
 use kudel_server::transport::udp::{UdpServer, UdpSessionRateLimitConfig};
 use kudel_server::transport::ReliableServerLink;
+use kudel_server::transport::ServerTransport;
 use kudel_server::{GameEvent, Server, ServerConfig};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -121,7 +122,7 @@ fn probe_envelope(route_id: u16) -> Envelope {
 struct RawUdpHarness {
     server_addr: std::net::SocketAddr,
     event_rx: mpsc::Receiver<GameEvent>,
-    transport_probe_tx: mpsc::Sender<SessionEnvelope>,
+    transport_probe_tx: mpsc::Sender<TransportCommand>,
     server_task: tokio::task::JoinHandle<()>,
     transport_task: tokio::task::JoinHandle<()>,
 }
@@ -136,7 +137,7 @@ impl Drop for RawUdpHarness {
 async fn spawn_raw_udp_harness(
     udp_config: UdpSessionRateLimitConfig,
     reliability: ReliabilityConfig,
-    mut server_config: ServerConfig,
+    server_config: ServerConfig,
 ) -> RawUdpHarness {
     let probe = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let server_addr = probe.local_addr().unwrap();
@@ -151,7 +152,8 @@ async fn spawn_raw_udp_harness(
         let _ = UdpServer::new(server_addr)
             .require_encryption(false)
             .with_session_rate_limit(udp_config)
-            .run(t_in_tx, t_out_rx, Some(ready_tx))
+            .with_ready(ready_tx)
+            .run(t_in_tx, t_out_rx)
             .await;
     });
     ready_rx.await.expect("UDP server failed to start");
@@ -159,8 +161,6 @@ async fn spawn_raw_udp_harness(
     let (srv_in_rx, srv_out_tx) = ReliableServerLink::new(reliability.clone())
         .with_tick(Duration::from_millis(10))
         .spawn(t_in_rx, t_out_tx);
-    server_config.reliability = Some(reliability);
-    server_config.retransmit_tick = Duration::from_millis(10);
     let mut server = Server::with_full_config(
         srv_in_rx,
         srv_out_tx,
@@ -307,7 +307,8 @@ async fn udp_reliable_ordered_end_to_end() {
     let server_transport = UdpServer::new(server_addr).require_encryption(false);
     let transport_task = tokio::spawn(async move {
         let _ = server_transport
-            .run(t_in_tx, t_out_rx, Some(ready_tx))
+            .with_ready(ready_tx)
+            .run(t_in_tx, t_out_rx)
             .await;
     });
     ready_rx.await.expect("UDP server failed to start");
@@ -317,11 +318,7 @@ async fn udp_reliable_ordered_end_to_end() {
         .with_tick(Duration::from_millis(10))
         .spawn(t_in_rx, t_out_tx);
 
-    let server_cfg = ServerConfig {
-        reliability: Some(fast_reliability()),
-        retransmit_tick: Duration::from_millis(10),
-        ..Default::default()
-    };
+    let server_cfg = ServerConfig::default();
     let mut server = Server::with_full_config(
         srv_in_rx,
         srv_out_tx,
@@ -443,7 +440,8 @@ async fn udp_encrypted_reliable_end_to_end() {
         .require_encryption(true);
     let transport_task = tokio::spawn(async move {
         let _ = server_transport
-            .run(t_in_tx, t_out_rx, Some(ready_tx))
+            .with_ready(ready_tx)
+            .run(t_in_tx, t_out_rx)
             .await;
     });
     ready_rx.await.expect("UDP server failed to start");
@@ -451,11 +449,7 @@ async fn udp_encrypted_reliable_end_to_end() {
     let (srv_in_rx, srv_out_tx) = ReliableServerLink::new(fast_reliability())
         .with_tick(Duration::from_millis(10))
         .spawn(t_in_rx, t_out_tx);
-    let server_cfg = ServerConfig {
-        reliability: Some(fast_reliability()),
-        retransmit_tick: Duration::from_millis(10),
-        ..Default::default()
-    };
+    let server_cfg = ServerConfig::default();
     let mut server = Server::with_full_config(
         srv_in_rx,
         srv_out_tx,
@@ -573,7 +567,8 @@ async fn udp_client_handle_reliable_to_server() {
     let server_transport = UdpServer::new(server_addr).require_encryption(false);
     let transport_task = tokio::spawn(async move {
         let _ = server_transport
-            .run(t_in_tx, t_out_rx, Some(ready_tx))
+            .with_ready(ready_tx)
+            .run(t_in_tx, t_out_rx)
             .await;
     });
     ready_rx.await.expect("UDP server failed to start");
@@ -583,11 +578,7 @@ async fn udp_client_handle_reliable_to_server() {
         .with_tick(Duration::from_millis(10))
         .spawn(t_in_rx, t_out_tx);
 
-    let server_cfg = ServerConfig {
-        reliability: Some(fast_reliability()),
-        retransmit_tick: Duration::from_millis(10),
-        ..Default::default()
-    };
+    let server_cfg = ServerConfig::default();
     let mut server = Server::with_full_config(
         srv_in_rx,
         srv_out_tx,
@@ -730,10 +721,10 @@ async fn udp_connection_timeout_reclaims_transport_and_reliability_session() {
     const STALE_PROBE_ROUTE: u16 = 321;
     harness
         .transport_probe_tx
-        .send(SessionEnvelope::new(
+        .send(TransportCommand::Send(SessionEnvelope::new(
             old_session,
             probe_envelope(STALE_PROBE_ROUTE),
-        ))
+        )))
         .await
         .unwrap();
     assert_route_absent(&client, STALE_PROBE_ROUTE, Duration::from_millis(150)).await;
@@ -900,4 +891,125 @@ async fn udp_per_ip_session_creation_flood_is_limited() {
         }
         other => panic!("expected GameMessage after flood, got {other:?}"),
     }
+}
+
+/// One `Reliable` message must not stop the `ReliableOrdered` ones after it, and
+/// more than a send window of them must get through. The network loses nothing.
+#[tokio::test]
+async fn udp_mixed_reliable_modes_all_arrive() {
+    const COUNT: u32 = 150;
+    let (ready, address) = tokio::sync::oneshot::channel();
+    let udp = UdpServer::new("127.0.0.1:0".parse().unwrap())
+        .with_datagram_encryption([1; 32])
+        .with_ready(ready);
+    let (incoming, outgoing, _task) = ReliableServerLink::new(fast_reliability())
+        .wrap(udp)
+        .start();
+    let mut server = Server::new(incoming, outgoing);
+
+    let (in_tx, in_rx) = mpsc::channel(64);
+    let (out_tx, out_rx) = mpsc::channel(64);
+    let config = ClientConfig {
+        reliability: Some(fast_reliability()),
+        ..Default::default()
+    };
+    let mut client = Client::with_full_config(
+        in_rx,
+        out_tx,
+        json(),
+        json(),
+        config,
+        None,
+        NoCompressor,
+        NoEncryptor,
+        None,
+    );
+    client.connect().await.unwrap();
+    let handle = client.handle();
+    let udp = UdpClient::new(address.await.unwrap().to_string()).with_datagram_encryption([1; 32]);
+    let link = ReliableLink::new(udp, fast_reliability());
+    tokio::spawn(client.run_with(link, in_tx, out_rx));
+
+    let mut sender = Some(handle);
+    let mut got = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        while got.len() < COUNT as usize {
+            match server.tick().await.unwrap() {
+                Some(GameEvent::PlayerConnected(_)) => {
+                    let handle = sender.take().unwrap();
+                    tokio::spawn(async move {
+                        for seq in 0..COUNT {
+                            let mode = match seq % 10 {
+                                5 => ReliabilityMode::Reliable,
+                                _ => ReliabilityMode::ReliableOrdered,
+                            };
+                            let message = TestMsg { seq, value: 0.0 };
+                            handle.send_message(json(), &message, mode, None).unwrap();
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    });
+                }
+                Some(GameEvent::GameMessage { envelope, .. }) => {
+                    got.push(json().decode::<TestMsg>(&envelope.payload).unwrap().seq);
+                }
+                Some(GameEvent::PlayerDisconnected(_)) => break,
+                _ => {}
+            }
+        }
+    })
+    .await;
+    got.sort();
+    assert_eq!(got, (0..COUNT).collect::<Vec<_>>());
+}
+
+/// The TTL given to `send_message_with` reaches the reliability layer.
+#[tokio::test]
+async fn message_ttl_overrides_the_default() {
+    use kudel_protocol::{PeerIdentity, ReliabilitySupport, TransportEvent};
+    let (net_tx, net_rx) = mpsc::channel(64);
+    let (to_net, mut sent) = mpsc::channel(64);
+    let (incoming, outgoing) = ReliableServerLink::new(fast_reliability())
+        .with_tick(Duration::from_millis(5))
+        .spawn(net_rx, to_net);
+    let mut server = Server::new(incoming, outgoing);
+    let session_id = SessionId::new_v4();
+    net_tx
+        .send(TransportEvent::Opened {
+            session_id,
+            identity: PeerIdentity::Anonymous,
+            reliability: ReliabilitySupport::Off,
+        })
+        .await
+        .unwrap();
+    let hello = SessionEnvelope::new(session_id, reliable_hello());
+    net_tx.send(TransportEvent::Message(hello)).await.unwrap();
+    let wait = Duration::from_secs(5);
+    let connected = async {
+        while !matches!(
+            server.tick().await.unwrap(),
+            Some(GameEvent::PlayerConnected(_))
+        ) {}
+    };
+    tokio::time::timeout(wait, connected).await.unwrap();
+
+    let message = TestMsg { seq: 1, value: 0.0 };
+    let ttl = Duration::from_millis(50); // the default is 30 s
+    server
+        .send_message_with(session_id, message, ReliabilityMode::Reliable, ttl)
+        .await
+        .unwrap();
+    let dropped = async {
+        while !matches!(
+            server.tick().await.unwrap(),
+            Some(GameEvent::MessageDropped { .. })
+        ) {}
+    };
+    tokio::time::timeout(wait, dropped).await.unwrap();
+    // The other side is told not to wait for it.
+    let skipped = async {
+        while !matches!(sent.recv().await.unwrap(),
+            TransportCommand::Send(m) if m.envelope.route_id == routes::SKIP)
+        {}
+    };
+    tokio::time::timeout(wait, skipped).await.unwrap();
 }

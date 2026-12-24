@@ -21,9 +21,8 @@ A UDP server. The clients must use the same key.
 use kudel_protocol::compression::NoCompressor;
 use kudel_protocol::encryption::NoEncryptor;
 use kudel_protocol::{CodecType, ReliabilityConfig};
-use kudel_server::transport::{udp::UdpServer, ReliableServerLink};
+use kudel_server::transport::{udp::UdpServer, ReliableServerLink, ServerTransport};
 use kudel_server::{GameEvent, Server, ServerConfig};
-use tokio::sync::mpsc;
 
 /// 32 random bytes shared by the server and all players.
 fn load_key() -> [u8; 32] {
@@ -33,18 +32,12 @@ fn load_key() -> [u8; 32] {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // transport <-> reliability <-> event loop
-    let (transport_tx, from_transport) = mpsc::channel(100);
-    let (to_transport, transport_rx) = mpsc::channel(100);
     let transport = UdpServer::new("127.0.0.1:8080".parse()?).with_datagram_encryption(load_key());
-    tokio::spawn(transport.run(transport_tx, transport_rx, None));
-    let (incoming, outgoing) =
-        ReliableServerLink::new(ReliabilityConfig::default()).spawn(from_transport, to_transport);
+    let link = ReliableServerLink::new(ReliabilityConfig::default());
+    let (incoming, outgoing, _task) = link.wrap(transport).start();
 
     let json = CodecType::from_id(1)?;
-    let config = ServerConfig {
-        reliability: Some(ReliabilityConfig::default()),
-        ..Default::default()
-    };
+    let config = ServerConfig::default();
     let mut server = Server::with_full_config(
         incoming, outgoing, json, json, config, None, None, NoCompressor, NoEncryptor,
     );
@@ -66,7 +59,8 @@ An error from `tick()` means that the transport is gone.
 ## Before you expose a server
 
 - Anyone who can reach the port can connect. A UDP key is shared by all players, and QUIC proves the server's identity, not the player's.
-- `PlayerConnected` arrives before authentication. With `auth_required`, game messages are ignored until the player is authorized.
+- With `auth_required`, `PlayerConnected` arrives after the login. Until then the player's game messages are ignored, and sending to the player returns `ServerError::NotJoined`.
+- A client that never logs in keeps its slot while it answers PING.
 - The WebSocket transport has no TLS. Put it behind a TLS proxy for browser clients.
 - Control messages such as PING are not rate limited.
 

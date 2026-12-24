@@ -5,7 +5,7 @@
 //! while keeping the client and server event loops transport-agnostic.
 
 use crate::compat::mpsc;
-use crate::Envelope;
+use crate::{CloseReason, Envelope};
 use async_trait::async_trait;
 
 /// Transport layer abstraction for network communication
@@ -55,6 +55,11 @@ pub trait Transport: 'static {
     /// Error type for this transport
     type Error: std::error::Error + 'static;
 
+    /// Turns an error of this transport into the reason shown to the player.
+    fn close_reason(error: &Self::Error) -> CloseReason {
+        CloseReason::Unavailable(error.to_string())
+    }
+
     /// Runs the transport layer, bridging envelope channels
     ///
     /// This method establishes connectivity (connect for clients, listen for servers)
@@ -90,6 +95,11 @@ pub trait Transport: Send + 'static {
     /// Error type for this transport
     type Error: std::error::Error + Send + Sync + 'static;
 
+    /// Turns an error of this transport into the reason shown to the player.
+    fn close_reason(error: &Self::Error) -> CloseReason {
+        CloseReason::Unavailable(error.to_string())
+    }
+
     /// Runs the transport layer, bridging envelope channels
     ///
     /// This method establishes connectivity (connect for clients, listen for servers)
@@ -122,6 +132,11 @@ pub trait Transport: 'static {
     }
     /// Error type for this transport
     type Error: std::error::Error + 'static;
+
+    /// Turns an error of this transport into the reason shown to the player.
+    fn close_reason(error: &Self::Error) -> CloseReason {
+        CloseReason::Unavailable(error.to_string())
+    }
 
     /// Runs the transport layer, bridging envelope channels
     ///

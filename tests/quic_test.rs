@@ -9,16 +9,18 @@ use kudel_client::transport::Transport;
 use kudel_client::{Client, ClientConfig};
 use kudel_protocol::compression::NoCompressor;
 use kudel_protocol::encryption::NoEncryptor;
-use kudel_protocol::messages::{routes, Disconnect, DisconnectReason};
+use kudel_protocol::messages::{routes, DisconnectReason};
 use kudel_protocol::quic::{CertificateFingerprint, QuicConfig, QuicError, QuicIdentity};
 use kudel_protocol::resume::ResumeSnapshot;
 use kudel_protocol::{
-    CodecType, Envelope, EnvelopeFlags, GameMessage, ReliabilityConfig, ReliabilityMode,
-    SessionEnvelope, SessionId, CURRENT_PROTOCOL_VERSION,
+    CloseReason, CodecType, Envelope, EnvelopeFlags, GameMessage, ReliabilityConfig,
+    ReliabilityMode, SessionEnvelope, SessionId, TransportCommand, TransportEvent,
+    CURRENT_PROTOCOL_VERSION,
 };
 use kudel_protocol_derive::GameMessage;
 use kudel_server::transport::admission::SessionRateLimitConfig;
 use kudel_server::transport::quic::QuicServer;
+use kudel_server::transport::ServerTransport;
 use kudel_server::{GameEvent, Server, ServerConfig};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
@@ -66,8 +68,8 @@ fn ordered(route: u16) -> Envelope {
 struct Host {
     addr: SocketAddr,
     fingerprint: CertificateFingerprint,
-    rx: mpsc::Receiver<SessionEnvelope>,
-    tx: mpsc::Sender<SessionEnvelope>,
+    rx: mpsc::Receiver<TransportEvent>,
+    tx: mpsc::Sender<TransportCommand>,
 }
 
 fn host(config: QuicConfig) -> Host {
@@ -109,13 +111,32 @@ fn dial(host: &Host, inbox: usize) -> Peer {
 }
 
 impl Host {
+    /// Next message; connections opening and closing are skipped.
     async fn recv(&mut self) -> SessionEnvelope {
+        loop {
+            if let TransportEvent::Message(message) = self.event().await {
+                return message;
+            }
+        }
+    }
+
+    async fn event(&mut self) -> TransportEvent {
         timeout(WAIT, self.rx.recv()).await.unwrap().unwrap()
+    }
+
+    async fn closed(&mut self) -> (SessionId, CloseReason) {
+        loop {
+            if let TransportEvent::Closed { session_id, reason } = self.event().await {
+                return (session_id, reason);
+            }
+        }
     }
 
     async fn send(&self, session: SessionId, envelope: Envelope) {
         self.tx
-            .send(SessionEnvelope::new(session, envelope))
+            .send(TransportCommand::Send(SessionEnvelope::new(
+                session, envelope,
+            )))
             .await
             .unwrap();
     }
@@ -215,7 +236,7 @@ async fn messages_sent_right_after_hello_never_overtake_it() {
         assert_eq!(host.recv().await.envelope.route_id, 300);
         peer.task.abort();
         // The aborted client surfaces as exactly one lost session.
-        assert_eq!(host.recv().await.envelope.route_id, routes::DISCONNECT);
+        assert!(host.closed().await.1.may_return());
     }
 }
 
@@ -294,8 +315,12 @@ async fn connection_cap_refuses_extra_clients_until_a_slot_is_free() {
             peer.tx.send(ordered(routes::HELLO)).await.unwrap();
             loop {
                 match timeout(Duration::from_millis(200), host.rx.recv()).await {
-                    Ok(Some(env)) if env.envelope.route_id == routes::HELLO => return env,
-                    Ok(Some(_)) => {} // the first client's DISCONNECT
+                    Ok(Some(TransportEvent::Message(message)))
+                        if message.envelope.route_id == routes::HELLO =>
+                    {
+                        return
+                    }
+                    Ok(Some(_)) => {} // the first client leaving
                     _ => break,
                 }
             }
@@ -325,10 +350,7 @@ async fn slow_client_is_dropped_without_stalling_others() {
         host.send(healthy_id, env).await;
         assert_eq!(healthy.recv().await.msg_id, id);
     }
-    let lost = host.recv().await;
-    assert_eq!(lost.session_id, slow_id);
-    let reason: Disconnect = json().decode(&lost.envelope.payload).unwrap();
-    assert_eq!(reason.reason, DisconnectReason::Overloaded);
+    assert_eq!(host.closed().await, (slow_id, CloseReason::Overloaded));
 }
 
 /// Sends big messages followed at once by DISCONNECT, and expects all of them to
@@ -399,7 +421,6 @@ fn game(guest_resume: bool, quic: QuicConfig) -> Game {
         tx,
     } = host(quic);
     let config = ServerConfig {
-        reliability: Some(ReliabilityConfig::default()),
         guest_resume: guest_resume.then(Default::default),
         ..Default::default()
     };

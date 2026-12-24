@@ -48,9 +48,11 @@ pub mod error;
 /// decorators (native-only, tokio-async).
 #[cfg(feature = "native")]
 pub mod link;
+pub mod memory;
 pub mod message_registry;
 pub mod messages;
 pub mod payload;
+pub mod peer;
 #[cfg(all(feature = "quic", not(feature = "wasm")))]
 pub mod quic;
 pub mod reliability;
@@ -72,6 +74,7 @@ pub use messages::{
     MessageDropped, Ping, Pong,
 };
 pub use payload::{open_payload, PayloadError};
+pub use peer::{CloseReason, PeerIdentity, ReliabilitySupport, TransportCommand, TransportEvent};
 pub use reliability::{
     ExpiredMessage, Inbound, MonoMillisecond, ReceiveOutcome, ReliabilityConfig, ReliabilityMode,
     ReliablePipe, SessionPipe, TickOutput, WindowFull,

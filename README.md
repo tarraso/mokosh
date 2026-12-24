@@ -2,7 +2,7 @@
 
 Kudel is a Rust networking library for multiplayer games in which the server decides what happens. It carries your messages between a game server and its clients over WebSocket, UDP or QUIC, and works with Bevy, Godot, or no engine at all.
 
-> **Status: early (0.1).** The API will change. Read [Known limitations](#known-limitations) before you build on it.
+> **Status: early (0.2).** The API will change. Read [Known limitations](#known-limitations) before you build on it.
 
 ## Why Kudel
 
@@ -44,7 +44,8 @@ This program runs a server and a client together. Copy it into `src/main.rs`, an
 use kudel::client::transport::{websocket::WebSocketClient, Transport};
 use kudel::client::Client;
 use kudel::protocol::{CodecType, ReliabilityMode};
-use kudel::server::{transport::websocket::WebSocketServer, GameEvent, Server};
+use kudel::server::transport::{websocket::WebSocketServer, ServerTransport};
+use kudel::server::{GameEvent, Server};
 use kudel_protocol_derive::GameMessage;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
@@ -64,14 +65,12 @@ struct World {
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-async fn server(ready: oneshot::Sender<()>) -> Result {
+async fn server(ready: oneshot::Sender<std::net::SocketAddr>) -> Result {
     // Two channels connect the transport to the event loop.
-    let (incoming_tx, incoming_rx) = mpsc::channel(100);
-    let (outgoing_tx, outgoing_rx) = mpsc::channel(100);
-    let transport = WebSocketServer::new("127.0.0.1:8080".parse()?);
-    tokio::spawn(transport.run(incoming_tx, outgoing_rx, Some(ready)));
+    let transport = WebSocketServer::new("127.0.0.1:8080".parse()?).with_ready(ready);
+    let (incoming, outgoing, _task) = transport.start();
 
-    let mut server = Server::new(incoming_rx, outgoing_tx);
+    let mut server = Server::new(incoming, outgoing);
     let mut world = World { x: 0.0 };
     loop {
         match server.tick().await? {
@@ -130,7 +129,7 @@ Next steps: the [UDP server](examples/platformer/server_udp.rs) and [client](exa
 | The client verifies the server | browsers only, through a TLS proxy | anyone with the key | certificate fingerprint |
 | Resuming a session after a disconnect | no | yes | yes |
 
-On UDP and QUIC every message has a delivery mode: `Unreliable`, `UnreliableSequenced` (only newer ones count), `Reliable`, or `ReliableOrdered`. Both ends must set `reliability` in their config. UDP also needs the `ReliableLink` and `ReliableServerLink` wrappers; QUIC does not.
+On UDP and QUIC every message has a delivery mode: `Unreliable`, `UnreliableSequenced` (only newer ones count), `Reliable`, or `ReliableOrdered`. The client must set `reliability` in its config; on the server it follows from the transport. UDP also needs the `ReliableLink` and `ReliableServerLink` wrappers; QUIC does not.
 
 UDP refuses to start without a key. Generate your own, since the one in the examples is public. Every player has the same key, so it does not protect players from each other. Neither UDP nor QUIC tells the server who a player is.
 
@@ -145,18 +144,17 @@ UDP refuses to start without a key. Generate your own, since the one in the exam
 | Godot client (`NetClient`) | working, WebSocket only |
 | Browser client | working, see limitations |
 | Prediction and reconciliation | experimental |
-| Client authentication | incomplete |
+| Client authentication | working, see limitations |
 | Interest management, rooms | planned |
 
 ## Known limitations
 
-- **Authentication:** the server supports `AuthProvider`, but the native client cannot send credentials once its event loop is running. For now, check players with your own messages.
+- **Authentication:** wait for `ClientHandle::authenticate` before sending game messages; earlier ones are lost if the server requires a login. `ReconnectingClient` cannot log in yet. A client that never logs in keeps its slot while it answers PING.
 - **Prediction:** reconciliation replays inputs without the physics steps between them, so corrections can be visible.
-- **Browser client:** keepalive and timeouts do not run in WASM, so a lost connection may go unnoticed.
+- **Browser client:** a burst of messages can overflow its queue, and some are lost.
 - **Native WebSocket client:** `wss://` does not work yet, because no root certificates are configured. Use QUIC for encrypted native connections.
 - **Payload encryption** uses one key for all clients and does not protect message headers. Prefer QUIC, or UDP with a key.
 - **Rate limits** apply to game messages, not to control messages such as PING.
-- **`Server::tick()` must not be cancelled** halfway. In a `tokio::select!` next to a timer, a full outgoing channel can lose a reply; give the channels enough capacity.
 
 ## Running the demos
 

@@ -12,6 +12,7 @@ use kudel_examples_shared::platformer::{GameState, PlayerInput};
 use kudel_protocol::{
     messages::{routes, Hello, HelloOk},
     Envelope, EnvelopeFlags, GameMessage, Transport, CURRENT_PROTOCOL_VERSION,
+    MIN_PROTOCOL_VERSION,
 };
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
@@ -79,7 +80,7 @@ async fn connect_to_server(
     let hello = Hello {
         guest_resume: false,
         protocol_version: CURRENT_PROTOCOL_VERSION,
-        min_protocol_version: CURRENT_PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
         codec_id: 1, // JSON
         schema_hash: 0,
         reliability: false, // WebSocket transport, reliability layer off
@@ -215,6 +216,7 @@ pub fn send_player_input(
             flags: EnvelopeFlags::RELIABLE,
             payload_len,
             payload,
+            ttl: None,
         };
 
         msg_counter.0 = msg_counter.0.wrapping_add(1);

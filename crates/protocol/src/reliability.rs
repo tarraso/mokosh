@@ -10,7 +10,8 @@
 //!   [`EnvelopeFlags`] so it travels on the wire.
 //! - `ReliabilitySender` — tracks outstanding reliable messages, retransmits
 //!   them on a timer with exponential backoff, and gives up after a per-message
-//!   TTL (or a hard retry cap), reporting the drop.
+//!   TTL (or a hard retry cap), reporting the drop and telling the receiver to
+//!   [skip](routes::SKIP) the message.
 //! - `ReliabilityReceiver` — deduplicates, optionally reorders, and produces
 //!   [`Ack`]s (cumulative + selective bitmap).
 //! - `ReliabilityChannel` — one sender + receiver over one sequence space.
@@ -21,7 +22,7 @@
 //! serialized; it lives in the local outstanding table.
 
 use crate::messages::GAME_MESSAGES_START;
-use crate::messages::{ack_channel, Ack};
+use crate::messages::{ack_channel, routes, Ack};
 use crate::{Envelope, EnvelopeFlags};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -72,6 +73,7 @@ pub enum ReliabilityMode {
     /// Guaranteed delivery (ACK + retransmit); delivered as soon as received.
     Reliable,
     /// Guaranteed delivery AND strictly in-order delivery (receiver buffers gaps).
+    /// Also waits for every [`Reliable`](Self::Reliable) message sent before it.
     ReliableOrdered,
 }
 
@@ -132,7 +134,8 @@ pub struct ReliabilityConfig {
     pub max_rto: Duration,
     /// Multiplier applied to RTO on each retransmission (exponential backoff).
     pub backoff_factor: f32,
-    /// Hard cap on retransmissions regardless of TTL.
+    /// Hard cap on retransmissions regardless of TTL. The default is reached after
+    /// 11 to 13 seconds; raise it for messages that must live longer.
     pub max_retries: u32,
     /// Default per-message TTL when the caller doesn't specify one.
     pub default_ttl: Duration,
@@ -208,8 +211,8 @@ struct OutstandingMessage {
     rto: Duration,
     retransmitted: bool,
     /// Whether TTL / retry-cap may drop this message. False for `ReliableOrdered`
-    /// (dropping an ordered message would permanently stall the stream), so those
-    /// retransmit until ACKed or the connection is torn down by keepalive timeout.
+    /// and for the `SKIP` that replaces a dropped message: those retransmit until
+    /// ACKed or the connection is torn down by keepalive timeout.
     droppable: bool,
 }
 
@@ -255,9 +258,8 @@ impl ReliabilitySender {
     ///
     /// `ttl` and the retry cap only apply to [`ReliabilityMode::Reliable`]
     /// (unordered). For [`ReliabilityMode::ReliableOrdered`] they are ignored:
-    /// dropping an ordered message would leave a gap the receiver waits on
-    /// forever, so ordered messages retransmit until ACKed (the connection-level
-    /// keepalive timeout reaps a truly dead peer).
+    /// ordered messages retransmit until ACKed (the connection-level keepalive
+    /// timeout reaps a truly dead peer).
     pub fn on_send(
         &mut self,
         envelope: &Envelope,
@@ -268,7 +270,7 @@ impl ReliabilitySender {
         if !mode.is_reliable() {
             return;
         }
-        // Ordered messages must never be dropped (would stall the stream).
+        // Ordered messages are guaranteed, whatever the TTL.
         let droppable = !mode.is_ordered();
         let rto = self.base_rto();
         if envelope.msg_id > self.highest_sent {
@@ -291,10 +293,14 @@ impl ReliabilitySender {
 
     /// Processes an incoming ACK, clearing acknowledged messages and updating RTT.
     ///
-    /// Returns the list of sequence numbers that were acknowledged.
+    /// Returns the list of sequence numbers that were acknowledged. An ACK for
+    /// messages that were never sent is ignored: it would lift the window limit.
     pub fn on_ack(&mut self, ack: &Ack, now: MonoMillisecond) -> Vec<u64> {
         let mut acked = Vec::new();
         let cum = ack.cumulative_ack;
+        if cum > self.highest_sent {
+            return acked;
+        }
         if cum > self.acked_cumulative {
             self.acked_cumulative = cum;
         }
@@ -356,28 +362,36 @@ impl ReliabilitySender {
         out
     }
 
-    /// Removes and returns messages that have exhausted their TTL or retry cap.
+    /// Returns messages that have exhausted their TTL or retry cap, each once.
     ///
-    /// Only `droppable` (non-ordered) messages are ever reaped; `ReliableOrdered`
-    /// messages are never dropped here (see [`on_send`](Self::on_send)).
+    /// Only `droppable` (non-ordered) messages are ever given up on; see
+    /// [`on_send`](Self::on_send). A `SKIP` takes the place of each one, due at
+    /// once: without it the receiver would wait for the missing number forever.
     pub fn poll_expired(&mut self, now: MonoMillisecond) -> Vec<ExpiredMessage> {
         let max_retries = self.cfg.max_retries;
-        let keys: Vec<u64> = self
-            .outstanding
-            .iter()
-            .filter(|(_, m)| m.droppable && (now >= m.expires_at || m.retries >= max_retries))
-            .map(|(k, _)| *k)
-            .collect();
-
-        let mut expired = Vec::with_capacity(keys.len());
-        for k in keys {
-            if let Some(m) = self.outstanding.remove(&k) {
-                expired.push(ExpiredMessage {
-                    seq: k,
-                    route_id: m.envelope.route_id,
-                    correlation_id: m.envelope.correlation_id,
-                });
+        let rto = self.base_rto();
+        let mut expired = Vec::new();
+        for (&seq, m) in &mut self.outstanding {
+            if !m.droppable || (now < m.expires_at && m.retries < max_retries) {
+                continue;
             }
+            expired.push(ExpiredMessage {
+                seq,
+                route_id: m.envelope.route_id,
+                correlation_id: m.envelope.correlation_id,
+            });
+            m.envelope = Envelope::new_simple(
+                m.envelope.protocol_version,
+                m.envelope.codec_id,
+                0,
+                routes::SKIP,
+                seq,
+                EnvelopeFlags::empty(),
+                bytes::Bytes::new(),
+            );
+            m.droppable = false;
+            m.rto = rto;
+            m.next_retransmit_at = now;
         }
         expired
     }
@@ -437,16 +451,12 @@ impl ReliabilitySender {
 pub(crate) struct ReliabilityReceiver {
     cfg: ReliabilityConfig,
     channel: u8,
-    /// Highest reliable sequence seen (frontier for `drain_ordered`'s skip).
-    highest_reliable_seen: u64,
     /// Highest `UnreliableSequenced` sequence seen (independent staleness check).
     highest_sequenced_seen: u64,
     /// Highest contiguous received sequence (cumulative ACK base).
     cumulative: u64,
     /// Selective bitmap: bit `i` => `cumulative + 1 + i` received (width [`ACK_WINDOW`]).
     above: u64,
-    /// Next sequence number the ordered stream will deliver.
-    deliver_next: u64,
     /// Out-of-order ordered messages awaiting their predecessors.
     ordering_buffer: BTreeMap<u64, Envelope>,
     pending_ack: bool,
@@ -459,11 +469,9 @@ impl ReliabilityReceiver {
         Self {
             cfg,
             channel,
-            highest_reliable_seen: 0,
             highest_sequenced_seen: 0,
             cumulative: 0,
             above: 0,
-            deliver_next: 1, // sequence numbers start at 1
             ordering_buffer: BTreeMap::new(),
             pending_ack: false,
             ack_due_at: None,
@@ -495,17 +503,40 @@ impl ReliabilityReceiver {
                 if self.is_received(seq) {
                     return ReceiveOutcome::DropDuplicate;
                 }
-                self.mark_received(seq);
-                if seq > self.highest_reliable_seen {
-                    self.highest_reliable_seen = seq;
+                if !self.mark_received(seq) {
+                    return ReceiveOutcome::Drop;
                 }
 
-                if mode.is_ordered() {
-                    self.deliver_ordered(seq, envelope)
+                let mut out = Vec::new();
+                if !mode.is_ordered() {
+                    out.push(envelope);
+                } else if seq <= self.cumulative
+                    || self.ordering_buffer.len() < self.cfg.ordering_buffer_limit
+                {
+                    self.ordering_buffer.insert(seq, envelope);
                 } else {
-                    ReceiveOutcome::Deliver(envelope)
+                    return ReceiveOutcome::BufferOverflow;
                 }
+                self.drain_ordered(&mut out);
+                Self::outcome(out)
             }
+        }
+    }
+
+    /// The sender gave up on `seq`: acknowledge it and release what waited for it.
+    pub fn on_skip(&mut self, seq: u64, now: MonoMillisecond) -> ReceiveOutcome {
+        self.schedule_ack(now);
+        self.mark_received(seq);
+        let mut out = Vec::new();
+        self.drain_ordered(&mut out);
+        Self::outcome(out)
+    }
+
+    fn outcome(mut out: Vec<Envelope>) -> ReceiveOutcome {
+        match out.len() {
+            0 => ReceiveOutcome::Drop, // buffered; nothing to deliver yet
+            1 => ReceiveOutcome::Deliver(out.remove(0)),
+            _ => ReceiveOutcome::DeliverMany(out),
         }
     }
 
@@ -527,44 +558,13 @@ impl ReliabilityReceiver {
         None
     }
 
-    fn deliver_ordered(&mut self, seq: u64, envelope: Envelope) -> ReceiveOutcome {
-        use std::cmp::Ordering;
-        match seq.cmp(&self.deliver_next) {
-            Ordering::Equal => {
-                let mut out = vec![envelope];
-                self.deliver_next += 1;
-                self.drain_ordered(&mut out);
-                if out.len() == 1 {
-                    ReceiveOutcome::Deliver(out.pop().unwrap())
-                } else {
-                    ReceiveOutcome::DeliverMany(out)
-                }
-            }
-            Ordering::Greater => {
-                if self.ordering_buffer.len() >= self.cfg.ordering_buffer_limit {
-                    return ReceiveOutcome::BufferOverflow;
-                }
-                self.ordering_buffer.insert(seq, envelope);
-                ReceiveOutcome::Drop // buffered; nothing to deliver yet
-            }
-            Ordering::Less => ReceiveOutcome::DropDuplicate,
-        }
-    }
-
-    /// Advances `deliver_next` over buffered messages and seqs already
-    /// delivered out-of-band (unordered-reliable on the same channel).
+    /// Takes out the ordered messages that no longer wait for an earlier one.
     fn drain_ordered(&mut self, out: &mut Vec<Envelope>) {
-        loop {
-            let next = self.deliver_next;
-            if let Some(env) = self.ordering_buffer.remove(&next) {
-                out.push(env);
-                self.deliver_next += 1;
-            } else if next <= self.highest_reliable_seen && self.is_received(next) {
-                // Delivered immediately as unordered-reliable; skip it.
-                self.deliver_next += 1;
-            } else {
+        while let Some(entry) = self.ordering_buffer.first_entry() {
+            if *entry.key() > self.cumulative {
                 break;
             }
+            out.push(entry.remove());
         }
     }
 
@@ -590,19 +590,26 @@ impl ReliabilityReceiver {
         }
     }
 
-    fn mark_received(&mut self, seq: u64) {
-        if seq == 0 || seq <= self.cumulative {
-            return;
+    /// Returns `false` for a number no correct sender uses: 0, or one beyond its
+    /// window. It cannot be remembered, so its duplicates would go unnoticed.
+    fn mark_received(&mut self, seq: u64) -> bool {
+        if seq == 0 {
+            return false;
+        }
+        if seq <= self.cumulative {
+            return true;
         }
         let i = seq - self.cumulative - 1;
-        if i < ACK_WINDOW {
-            self.above |= 1u64 << i;
+        if i >= ACK_WINDOW {
+            return false;
         }
+        self.above |= 1u64 << i;
         // Absorb contiguous run into the cumulative point.
         while self.above & 1 == 1 {
             self.cumulative += 1;
             self.above >>= 1;
         }
+        true
     }
 }
 
@@ -806,6 +813,10 @@ impl ReliablePipe {
     /// Feeds an inbound envelope through the appropriate channel's receiver
     /// (dedup / ordering). Channel is chosen by `env.route_id`.
     pub fn process_incoming(&mut self, env: Envelope, now: MonoMillisecond) -> ReceiveOutcome {
+        // SKIP is a control route, but its sequence belongs to the game channel.
+        if env.route_id == routes::SKIP {
+            return self.state.game.receiver.on_skip(env.msg_id, now);
+        }
         let channel = if Self::is_control(env.route_id) {
             &mut self.state.control
         } else {
@@ -838,6 +849,7 @@ impl ReliablePipe {
     /// - **best-effort control** (`route_id < 100` and **not** `SEQUENCED`, i.e.
     ///   PING/PONG/DISCONNECT with a bare `RELIABLE` bit) bypasses the receiver
     ///   entirely — delivered as-is, never deduped or ACKed;
+    /// - **`SKIP`** stands in for a game message the sender gave up on;
     /// - everything else (sequenced control HELLO/AUTH, and all game traffic)
     ///   goes through the channel receiver for dedup / ordering / ACK scheduling.
     ///
@@ -846,7 +858,7 @@ impl ReliablePipe {
     pub fn handle_incoming(&mut self, env: Envelope, now: MonoMillisecond) -> Inbound {
         let is_control = Self::is_control(env.route_id);
         let sequenced = env.flags.contains(EnvelopeFlags::SEQUENCED);
-        if is_control && !sequenced {
+        if is_control && !sequenced && env.route_id != routes::SKIP {
             return Inbound::Deliver(vec![env]);
         }
         match self.process_incoming(env, now) {
@@ -940,7 +952,7 @@ impl SessionPipe {
         }
     }
 
-    /// Feeds an inbound reliable/sequenced envelope through the state machine.
+    /// Feeds an inbound reliable/sequenced envelope or SKIP through the state machine.
     /// For a pass-through pipe there is no dedup/ordering, so the envelope is
     /// delivered as-is (callers gate this on [`is_reliable`](Self::is_reliable)
     /// and apply their own handling for the pass-through case).
@@ -975,7 +987,6 @@ impl SessionPipe {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::messages::routes;
     use bytes::Bytes;
 
     fn env(seq: u64, route_id: u16, mode: ReliabilityMode) -> Envelope {
@@ -996,6 +1007,14 @@ mod tests {
 
     fn t(ms: u64) -> MonoMillisecond {
         MonoMillisecond::from_millis(ms)
+    }
+
+    fn ack(cumulative_ack: u64, ack_bitmap: u64) -> Ack {
+        Ack {
+            channel: ack_channel::GAME,
+            cumulative_ack,
+            ack_bitmap,
+        }
     }
 
     // ---- mode <-> flags ----
@@ -1133,9 +1152,13 @@ mod tests {
         assert_eq!(expired.len(), 1);
         assert_eq!(expired[0].seq, 1);
         assert_eq!(expired[0].route_id, 100);
-        // Gone now — no second report and no retransmit.
+        // No second report; the receiver is told to skip it until it confirms.
         assert!(s.poll_expired(t(700)).is_empty());
-        assert!(s.poll_retransmits(t(700)).is_empty());
+        let skip = &s.poll_retransmits(t(700))[0];
+        assert_eq!((skip.route_id, skip.msg_id), (routes::SKIP, 1));
+        assert!(skip.payload.is_empty());
+        s.on_ack(&ack(1, 0), t(710));
+        assert!(s.poll_retransmits(t(60_000)).is_empty());
     }
 
     #[test]
@@ -1628,5 +1651,175 @@ mod tests {
         let out = p.tick(t(50));
         assert_eq!(out.acks.len(), 1);
         assert_eq!(out.acks[0].cumulative_ack, 1);
+    }
+
+    // ---- mixed modes, expiry and bad peers ----
+
+    const RELIABLE: ReliabilityMode = ReliabilityMode::Reliable;
+    const ORDERED: ReliabilityMode = ReliabilityMode::ReliableOrdered;
+
+    fn pipe() -> ReliablePipe {
+        ReliablePipe::new(cfg())
+    }
+
+    fn send(p: &mut ReliablePipe, mode: ReliabilityMode, ttl: u64, now: u64) -> Envelope {
+        let mut e = env(0, 100, mode);
+        p.stamp_outgoing(&mut e, mode, Duration::from_millis(ttl), t(now))
+            .expect("window full");
+        e
+    }
+
+    /// Sequence numbers handed to the application.
+    fn receive(p: &mut ReliablePipe, envelope: Envelope) -> Vec<u64> {
+        match p.handle_incoming(envelope, t(0)) {
+            Inbound::Deliver(out) => out.iter().map(|e| e.msg_id).collect(),
+            Inbound::Consumed => vec![],
+            Inbound::Overflow => panic!("overflow"),
+        }
+    }
+
+    #[test]
+    fn ordered_messages_follow_unordered_ones() {
+        // In order, without any loss.
+        let mut p = pipe();
+        assert_eq!(receive(&mut p, env(1, 100, RELIABLE)), [1]);
+        for seq in 2..=10 {
+            assert_eq!(receive(&mut p, env(seq, 100, ORDERED)), [seq]);
+        }
+
+        // The unordered message arrives last and releases the others.
+        let mut p = pipe();
+        assert!(receive(&mut p, env(3, 100, ORDERED)).is_empty());
+        assert!(receive(&mut p, env(2, 100, ORDERED)).is_empty());
+        assert_eq!(receive(&mut p, env(1, 100, RELIABLE)), [1, 2, 3]);
+        assert!(receive(&mut p, env(2, 100, ORDERED)).is_empty());
+    }
+
+    /// Any mix of modes over a network that loses and reorders packets.
+    #[test]
+    fn mixed_modes_survive_loss_and_reordering() {
+        for seed in 1..=200u64 {
+            let mut rng = seed;
+            let mut random = |n: u64| {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng % n
+            };
+            let (mut a, mut b) = (pipe(), pipe());
+            let (mut network, mut got, mut dropped) = (Vec::new(), Vec::new(), Vec::new());
+            let mut ordered = Vec::new();
+            for now in (0..60_000).step_by(25) {
+                if now < 5_000 && now % 100 == 0 {
+                    let mode = if random(2) == 0 { RELIABLE } else { ORDERED };
+                    let e = send(&mut a, mode, 300, now);
+                    if mode == ORDERED {
+                        ordered.push(e.msg_id);
+                    }
+                    network.push(e);
+                }
+                let out = a.tick(t(now));
+                dropped.extend(out.dropped.iter().map(|m| m.seq));
+                network.extend(out.retransmits);
+                for _ in 0..network.len() {
+                    let packet = network.swap_remove(random(network.len() as u64) as usize);
+                    match random(10) {
+                        0..=3 => {}
+                        4 => network.push(packet),
+                        _ => got.extend(receive(&mut b, packet)),
+                    }
+                }
+                for ack in b.tick(t(now)).acks {
+                    if random(10) > 3 {
+                        a.on_ack(&ack, t(now));
+                    }
+                }
+            }
+            let in_order: Vec<u64> = got
+                .iter()
+                .copied()
+                .filter(|s| ordered.contains(s))
+                .collect();
+            assert_eq!(in_order, ordered, "seed {seed}");
+            let mut unique = got.clone();
+            unique.sort();
+            unique.dedup();
+            assert_eq!(unique.len(), got.len(), "delivered twice, seed {seed}");
+            for seq in 1..=50 {
+                assert!(got.contains(&seq) || dropped.contains(&seq), "seed {seed}");
+            }
+            assert_eq!(a.state.game.sender.outstanding_len(), 0, "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn session_pipe_acknowledges_skip_and_releases_ordered_messages_once() {
+        let mut sender = pipe();
+        let mut receiver = SessionPipe::reliable(cfg());
+        send(&mut sender, RELIABLE, 10, 0); // lost
+        let second = send(&mut sender, ORDERED, 1000, 0);
+        assert!(matches!(
+            receiver.process_incoming(second, t(1)),
+            ReceiveOutcome::Drop
+        ));
+        let skip = sender.tick(t(10)).retransmits.remove(0);
+        assert_eq!(skip.route_id, routes::SKIP);
+        assert!(matches!(
+            receiver.process_incoming(skip.clone(), t(11)),
+            ReceiveOutcome::Deliver(e) if e.route_id == 100 && e.msg_id == 2
+        ));
+        assert!(matches!(
+            receiver.process_incoming(skip, t(12)),
+            ReceiveOutcome::Drop
+        ));
+        assert_eq!(receiver.tick(t(100)).acks, [ack(2, 0)]);
+    }
+
+    #[test]
+    fn expired_message_does_not_block_the_next_ones() {
+        let (mut a, mut b) = (pipe(), pipe());
+        send(&mut a, RELIABLE, 10, 0); // lost
+        let second = send(&mut a, ORDERED, 1000, 0);
+        assert!(receive(&mut b, second).is_empty());
+
+        let out = a.tick(t(10));
+        assert_eq!(out.dropped.len(), 1);
+        assert_eq!(out.retransmits.len(), 1);
+        assert_eq!(receive(&mut b, out.retransmits[0].clone()), [2]);
+        for now in (50..50_000).step_by(50) {
+            for ack in b.tick(t(now)).acks {
+                a.on_ack(&ack, t(now));
+            }
+            let next = send(&mut a, RELIABLE, 1000, now);
+            assert_eq!(receive(&mut b, next).len(), 1);
+        }
+    }
+
+    #[test]
+    fn ack_for_unsent_messages_is_ignored() {
+        let mut p = pipe();
+        p.on_ack(&ack(u64::MAX, 1), t(0));
+        p.on_ack(&ack(1, 0), t(0));
+        for _ in 0..ACK_WINDOW {
+            send(&mut p, ORDERED, 1000, 0);
+        }
+        p.on_ack(&ack(ACK_WINDOW + 1, u64::MAX), t(0));
+        assert_eq!(p.state.game.sender.outstanding_len() as u64, ACK_WINDOW);
+        assert!(p.state.game.sender.is_full());
+    }
+
+    #[test]
+    fn numbers_no_correct_sender_uses_are_not_delivered() {
+        let mut p = pipe();
+        for seq in [0, ACK_WINDOW + 1, u64::MAX] {
+            assert!(receive(&mut p, env(seq, 100, RELIABLE)).is_empty());
+            assert!(receive(&mut p, env(seq, 100, ORDERED)).is_empty());
+        }
+        // The last number of the window is fine.
+        assert_eq!(
+            receive(&mut p, env(ACK_WINDOW, 100, RELIABLE)),
+            [ACK_WINDOW]
+        );
+        assert!(receive(&mut p, env(ACK_WINDOW, 100, RELIABLE)).is_empty());
     }
 }

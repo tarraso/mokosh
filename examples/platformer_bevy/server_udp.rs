@@ -18,6 +18,7 @@ use kudel_protocol::encryption::NoEncryptor;
 use kudel_protocol::{CodecType, ReliabilityConfig, ReliabilityMode};
 use kudel_server::transport::udp::UdpServer;
 use kudel_server::transport::ReliableServerLink;
+use kudel_server::transport::ServerTransport;
 use kudel_server::{GameEvent, Server, ServerConfig};
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -44,7 +45,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_datagram_encryption(DEMO_UDP_PSK)
         .require_encryption(true);
     tokio::spawn(async move {
-        if let Err(e) = transport.run(t_in_tx, t_out_rx, Some(ready_tx)).await {
+        if let Err(e) = transport.with_ready(ready_tx).run(t_in_tx, t_out_rx).await {
             eprintln!("❌ Transport error: {}", e);
         }
     });
@@ -56,10 +57,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Server with the reliability layer enabled (the client must match — the
     // handshake negotiates it).
-    let config = ServerConfig {
-        reliability: Some(ReliabilityConfig::default()),
-        ..Default::default()
-    };
+    let config = ServerConfig::default();
     let mut server = Server::with_full_config(
         incoming_rx,
         outgoing_tx,

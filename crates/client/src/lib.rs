@@ -32,8 +32,10 @@ pub mod transport;
 // Re-export compat for public API
 pub use compat::mpsc;
 
+use futures::channel::oneshot;
 #[cfg(not(all(feature = "native", not(feature = "wasm"))))]
 use instant::Instant;
+use instant::SystemTime; // std's clock panics in browsers
 #[cfg(any(feature = "native", feature = "wasm"))]
 use kudel_protocol::messages::GAME_MESSAGES_START;
 use kudel_protocol::{
@@ -45,11 +47,10 @@ use kudel_protocol::{
     },
     open_payload,
     reliability::{ExpiredMessage, ReliabilityConfig, ReliabilityMode},
-    CodecType, ConnectionState, Envelope, EnvelopeFlags, MessageDropped, MessageRegistry,
-    CURRENT_PROTOCOL_VERSION, MIN_PROTOCOL_VERSION,
+    CloseReason, CodecType, ConnectionState, Envelope, EnvelopeFlags, MessageDropped,
+    MessageRegistry, CURRENT_PROTOCOL_VERSION, MIN_PROTOCOL_VERSION,
 };
 use std::time::Duration;
-use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(all(feature = "native", not(feature = "wasm")))]
 use tokio::time::Instant;
 
@@ -62,6 +63,10 @@ use futures::SinkExt;
 pub struct ClientConfig {
     /// Timeout for HELLO handshake
     pub hello_timeout: Duration,
+
+    /// Timeout for the answer to [`ClientHandle::authenticate`]. Keep it longer than
+    /// the server's own `auth_timeout`, so that the server can explain a refusal.
+    pub auth_timeout: Duration,
 
     /// Keepalive PING interval
     pub keepalive_interval: Duration,
@@ -82,6 +87,7 @@ impl Default for ClientConfig {
     fn default() -> Self {
         Self {
             hello_timeout: Duration::from_secs(5),
+            auth_timeout: Duration::from_secs(15),
             keepalive_interval: Duration::from_secs(30),
             connection_timeout: Duration::from_secs(60),
             reliability: None,
@@ -90,11 +96,21 @@ impl Default for ClientConfig {
     }
 }
 
+/// Credentials of [`ClientHandle::authenticate`] and the caller waiting for the answer.
+#[derive(Debug)]
+struct PendingAuth {
+    request: AuthRequest,
+    /// When AUTH_REQUEST was sent.
+    sent_at: Option<Instant>,
+    reply: oneshot::Sender<Result<Option<String>, ClientError>>,
+}
+
 /// A request handed to a running [`Client`] via [`ClientHandle`].
 #[derive(Debug)]
 enum ClientCommand {
     #[cfg(all(feature = "native", not(feature = "wasm")))]
     Control(Envelope),
+    Authenticate(PendingAuth),
     /// Send an already-codec-encoded game payload (route_id >= 100).
     SendGame {
         route_id: u16,
@@ -149,6 +165,55 @@ impl ClientHandle {
             )))
             .map_err(|_| ClientError::ChannelSendError)
     }
+
+    /// Logs in and waits for the server's answer. May be called right after
+    /// [`Client::connect`]: the credentials are sent once the server accepts the
+    /// connection. Needs the client to be running at the same time.
+    ///
+    /// Returns the session id chosen by the server's `AuthProvider`. Send game
+    /// messages only after that: a server with `auth_required` ignores earlier ones.
+    ///
+    /// # Errors
+    /// - [`ClientError::AuthenticationFailed`]: the server refused; the client stops.
+    /// - [`ClientError::AuthTimeout`]: no answer within [`ClientConfig::auth_timeout`];
+    ///   the client stops.
+    /// - [`ClientError::Stopped`]: the client ended before an answer. The result of
+    ///   [`Client::run_until_closed`] says why.
+    /// - [`ClientError::InvalidStateTransition`]: already logged in or logging in, or
+    ///   [`Client::connect`] was not called.
+    ///
+    /// ```
+    /// # use kudel_client::{Client, ClientError};
+    /// # #[cfg(feature = "native")]
+    /// # async fn example(mut client: Client) -> Result<(), ClientError> {
+    /// let handle = client.handle();
+    /// client.connect().await?;
+    /// tokio::spawn(client.run_until_closed());
+    /// handle.authenticate("passcode", b"secret").await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn authenticate(
+        &self,
+        method: &str,
+        credentials: &[u8],
+    ) -> Result<Option<String>, ClientError> {
+        let (reply, answer) = oneshot::channel();
+        let request = AuthRequest {
+            method: method.to_string(),
+            credentials: credentials.to_vec(),
+        };
+        self.cmd_tx
+            .clone()
+            .try_send(ClientCommand::Authenticate(PendingAuth {
+                request,
+                sent_at: None,
+                reply,
+            }))
+            .map_err(|_| ClientError::ChannelSendError)?;
+        answer.await.map_err(|_| ClientError::Stopped)?
+    }
+
     /// Queues an already-codec-encoded game payload (route_id >= 100) for the
     /// running client to send with the given reliability `mode`. `ttl: None`
     /// uses the configured default. Non-blocking; returns `Err` only if the
@@ -239,6 +304,8 @@ where
 
     guest_resume: bool,
     hello_started: Option<Instant>,
+    /// A login waiting for HELLO_OK or for AUTH_RESPONSE.
+    auth: Option<PendingAuth>,
     exit: Option<ClientExit>,
     #[cfg(all(feature = "native", not(feature = "wasm")))]
     connected_tx: Option<tokio::sync::watch::Sender<Option<HelloOk>>>,
@@ -385,6 +452,7 @@ where
             msg_id_counter: 1,
             guest_resume: false,
             hello_started: None,
+            auth: None,
             exit: None,
             resume_tx: None,
             #[cfg(all(feature = "native", not(feature = "wasm")))]
@@ -435,6 +503,7 @@ where
             ClientCommand::Control(envelope) => {
                 let _ = self.send(envelope).await;
             }
+            ClientCommand::Authenticate(auth) => self.start_auth(auth).await,
             ClientCommand::SendGame {
                 route_id,
                 schema_hash,
@@ -442,7 +511,6 @@ where
                 mode,
                 ttl,
             } => {
-                let ttl = ttl.unwrap_or_else(|| self.default_reliable_ttl());
                 if let Err(e) = self
                     .send_encoded(route_id, schema_hash, payload, mode, ttl)
                     .await
@@ -542,59 +610,38 @@ where
         self.last_rtt
     }
 
-    /// Authenticate with the server
-    ///
-    /// # Arguments
-    ///
-    /// * `method` - Authentication method (e.g., "mock", "passcode", "steam")
-    /// * `credentials` - Authentication credentials as bytes
-    ///
-    /// # Returns
-    ///
-    /// Ok(()) if authentication succeeds, Err otherwise
-    ///
-    /// # Errors
-    ///
-    /// Returns error if:
-    /// - Not in Connected state
-    /// - Failed to send AUTH_REQUEST
-    /// - Server rejected authentication
-    pub async fn authenticate(
-        &mut self,
-        method: &str,
-        credentials: &[u8],
-    ) -> Result<(), ClientError> {
-        // Authentication only allowed in Connected state
-        if !self.state.is_connected() {
-            return Err(ClientError::InvalidStateTransition(format!(
-                "Cannot authenticate in state: {}",
-                self.state
-            )));
+    /// Sends the credentials, or keeps them until the server accepts the connection.
+    async fn start_auth(&mut self, mut auth: PendingAuth) {
+        let waiting = matches!(
+            self.state,
+            ConnectionState::Connecting | ConnectionState::HelloSent
+        );
+        if self.auth.is_some() || !(waiting || self.state.is_connected()) {
+            let _ = auth
+                .reply
+                .send(Err(ClientError::InvalidStateTransition(format!(
+                    "Cannot authenticate in state: {}",
+                    self.state
+                ))));
+            return;
         }
-
-        tracing::info!(method = %method, "Sending AUTH_REQUEST");
-
-        // Create and send AUTH_REQUEST
-        let auth_request = AuthRequest {
-            method: method.to_string(),
-            credentials: credentials.to_vec(),
-        };
-
-        self.send_reliable_control_message(routes::AUTH_REQUEST, &auth_request)
-            .await?;
-
-        // Transition to AuthPending state
-        self.state
-            .transition_to(ConnectionState::AuthPending)
-            .map_err(|e| ClientError::InvalidStateTransition(e.to_string()))?;
-
-        tracing::debug!("Waiting for AUTH_RESPONSE");
-
-        Ok(())
+        if !waiting {
+            tracing::info!(method = %auth.request.method, "Sending AUTH_REQUEST");
+            let sent = self
+                .send_reliable_control_message(routes::AUTH_REQUEST, &auth.request)
+                .await;
+            if let Err(error) = sent {
+                let _ = auth.reply.send(Err(error));
+                return;
+            }
+            self.state = ConnectionState::AuthPending;
+            auth.sent_at = Some(Instant::now());
+        }
+        self.auth = Some(auth);
     }
 
     /// Runs the event loop, logging its terminal error for compatibility.
-    #[cfg(all(feature = "native", not(feature = "wasm")))]
+    #[cfg(any(feature = "native", feature = "wasm"))]
     pub async fn run(self) {
         if let Err(error) = self.run_until_closed().await {
             tracing::error!(%error, "Client stopped");
@@ -605,12 +652,7 @@ where
     /// Malformed inbound packets are logged and discarded.
     #[cfg(all(feature = "native", not(feature = "wasm")))]
     pub async fn run_until_closed(mut self) -> Result<ClientExit, ClientError> {
-        let tick = Duration::from_secs(1)
-            .min(self.config.keepalive_interval)
-            .min(self.config.hello_timeout)
-            .min(self.config.connection_timeout)
-            .max(Duration::from_millis(1));
-        let mut interval = crate::compat::time::interval(tick);
+        let mut interval = crate::compat::time::interval(self.tick());
         loop {
             if let Some(exit) = self.exit.take() {
                 return Ok(exit);
@@ -620,19 +662,7 @@ where
                     let Some(envelope) = result else {
                         return Ok(ClientExit::IncomingClosed);
                     };
-                    self.last_received = Instant::now();
-                    if envelope.route_id < GAME_MESSAGES_START {
-                        if let Err(error) = self.handle_control_message(envelope).await {
-                            match error {
-                                ClientError::InvalidMessage(_) => {
-                                    tracing::warn!(%error, "Discarding malformed control message");
-                                }
-                                _ => return Err(error),
-                            }
-                        }
-                    } else {
-                        self.handle_game_message(envelope).await;
-                    }
+                    self.handle_incoming(envelope).await?;
                 }
                 _ = interval.tick() => self.handle_periodic_tasks().await?,
                 Some(cmd) = self.cmd_rx.recv() => self.process_command(cmd).await,
@@ -640,54 +670,113 @@ where
         }
     }
 
-    /// Runs the main event loop (WASM version)
+    /// Runs the client together with its transport and reports why the connection
+    /// ended, including errors of the transport. Pass the transport's ends of the
+    /// channels the client was created with. Call [`Client::connect`] first.
     ///
-    /// This method will block until the incoming channel is closed.
-    /// For WASM, we use futures::select! and manual periodic task tracking.
+    /// ```
+    /// # use kudel_client::{transport::memory::MemoryTransport, Client, ClientExit};
+    /// # use tokio::sync::mpsc;
+    /// # async fn example(transport: MemoryTransport) -> Result<(), Box<dyn std::error::Error>> {
+    /// let (incoming_tx, incoming_rx) = mpsc::channel(100);
+    /// let (outgoing_tx, outgoing_rx) = mpsc::channel(100);
+    /// let mut client = Client::new(incoming_rx, outgoing_tx);
+    /// client.connect().await?;
+    /// match client.run_with(transport, incoming_tx, outgoing_rx).await? {
+    ///     ClientExit::TransportClosed(reason) => println!("Cannot play: {reason}"),
+    ///     exit => println!("Finished: {exit:?}"),
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[cfg(all(feature = "native", not(feature = "wasm")))]
+    pub async fn run_with<T: kudel_protocol::Transport>(
+        self,
+        transport: T,
+        incoming_tx: mpsc::Sender<Envelope>,
+        outgoing_rx: mpsc::Receiver<Envelope>,
+    ) -> Result<ClientExit, ClientError> {
+        /// Time the transport has to send the last messages of the client.
+        const CLOSE_GRACE: Duration = Duration::from_secs(3);
+
+        let network = transport.run(incoming_tx, outgoing_rx);
+        let client = self.run_until_closed();
+        tokio::pin!(network, client);
+        let result = tokio::select! {
+            exit = &mut client => {
+                let _ = tokio::time::timeout(CLOSE_GRACE, network).await;
+                return exit;
+            }
+            result = &mut network => result,
+        };
+        // The client still has to read what arrived before the end, such as a
+        // DISCONNECT that explains it.
+        let exit = client.await;
+        match (exit, result) {
+            (Ok(ClientExit::IncomingClosed) | Err(ClientError::ChannelSendError), Err(error)) => {
+                Ok(ClientExit::TransportClosed(T::close_reason(&error)))
+            }
+            (exit, _) => exit,
+        }
+    }
+
+    /// Runs until disconnect, channel closure, or a terminal protocol/timeout error.
+    /// Malformed inbound packets are logged and discarded.
     #[cfg(feature = "wasm")]
-    pub async fn run(mut self) {
-        use futures::StreamExt;
+    pub async fn run_until_closed(mut self) -> Result<ClientExit, ClientError> {
+        use futures::{FutureExt, StreamExt};
 
-        // Track last periodic task time
-        let mut last_periodic_check = Instant::now();
-        let periodic_interval = Duration::from_secs(1);
-
+        let tick = self.tick();
+        let mut timer = Box::pin(crate::compat::time::sleep(tick).fuse());
         loop {
+            if let Some(exit) = self.exit.take() {
+                return Ok(exit);
+            }
             futures::select! {
                 envelope = self.incoming_rx.next() => {
-                    match envelope {
-                        Some(envelope) => {
-                            // Update last received time
-                            self.last_received = Instant::now();
-                            self.handle_envelope(envelope).await;
-                        }
-                        None => {
-                            tracing::info!("Client shutting down: incoming channel closed");
-                            break;
-                        }
-                    }
+                    let Some(envelope) = envelope else {
+                        return Ok(ClientExit::IncomingClosed);
+                    };
+                    self.handle_incoming(envelope).await?;
                 }
-
-                // App sends arriving via a ClientHandle (routed through the client
-                // so codec/compression/encryption are applied consistently).
+                () = timer => {
+                    timer.set(crate::compat::time::sleep(tick).fuse());
+                    self.handle_periodic_tasks().await?;
+                }
                 cmd = self.cmd_rx.next() => {
                     if let Some(cmd) = cmd {
                         self.process_command(cmd).await;
                     }
                 }
-
-                complete => {
-                    // Check if it's time for periodic tasks
-                    let now = Instant::now();
-                    if now.duration_since(last_periodic_check) >= periodic_interval {
-                        last_periodic_check = now;
-                        if let Err(e) = self.handle_periodic_tasks().await {
-                            tracing::error!(error = %e, "Periodic task error");
-                            break;
-                        }
-                    }
-                }
             }
+        }
+    }
+
+    /// How often to check timeouts.
+    #[cfg(any(feature = "native", feature = "wasm"))]
+    fn tick(&self) -> Duration {
+        Duration::from_secs(1)
+            .min(self.config.keepalive_interval)
+            .min(self.config.hello_timeout)
+            .min(self.config.auth_timeout)
+            .min(self.config.connection_timeout)
+            .max(Duration::from_millis(1))
+    }
+
+    /// Processes one message. An error ends the client.
+    #[cfg(any(feature = "native", feature = "wasm"))]
+    async fn handle_incoming(&mut self, envelope: Envelope) -> Result<(), ClientError> {
+        self.last_received = Instant::now();
+        if envelope.route_id >= GAME_MESSAGES_START {
+            self.handle_game_message(envelope).await;
+            return Ok(());
+        }
+        match self.handle_control_message(envelope).await {
+            Err(error @ ClientError::InvalidMessage(_)) => {
+                tracing::warn!(%error, "Discarding malformed control message");
+                Ok(())
+            }
+            result => result,
         }
     }
 
@@ -705,8 +794,20 @@ where
             return Err(ClientError::HelloTimeout);
         }
 
-        // Check connection timeout (only when connected)
-        if self.state.is_connected() {
+        let auth_sent = self.auth.as_ref().and_then(|auth| auth.sent_at);
+        if auth_sent.is_some_and(|sent| now.duration_since(sent) >= self.config.auth_timeout) {
+            tracing::error!("The server did not answer AUTH_REQUEST");
+            if let Some(auth) = self.auth.take() {
+                let _ = auth.reply.send(Err(ClientError::AuthTimeout));
+            }
+            return Err(ClientError::AuthTimeout);
+        }
+
+        // Check connection timeout (only after the handshake)
+        if matches!(
+            self.state,
+            ConnectionState::Connected | ConnectionState::AuthPending | ConnectionState::Authorized
+        ) {
             if now.duration_since(self.last_received) >= self.config.connection_timeout {
                 tracing::error!("Connection timeout - no messages received");
                 return Err(ClientError::ConnectionTimeout);
@@ -724,7 +825,7 @@ where
     /// Sends a PING message for keepalive
     async fn send_ping(&mut self) -> Result<(), ClientError> {
         let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+            .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap()
             .as_millis() as u64;
 
@@ -734,27 +835,6 @@ where
 
         tracing::debug!(timestamp, "Sent PING");
         Ok(())
-    }
-
-    /// Handles a single incoming envelope
-    #[cfg(feature = "wasm")]
-    async fn handle_envelope(&mut self, envelope: Envelope) {
-        tracing::debug!(
-            route_id = envelope.route_id,
-            msg_id = envelope.msg_id,
-            payload_len = envelope.payload_len,
-            state = ?self.state,
-            "Client received envelope"
-        );
-
-        // Dispatch based on route_id: control messages (<100) vs game messages (>=100)
-        if envelope.route_id < GAME_MESSAGES_START {
-            if let Err(e) = self.handle_control_message(envelope).await {
-                tracing::error!(error = %e, "Error handling control message");
-            }
-        } else {
-            self.handle_game_message(envelope).await;
-        }
     }
 
     /// Handles control messages (route_id < 100).
@@ -863,6 +943,9 @@ where
         }
         tracing::info!("Connection established");
 
+        if let Some(auth) = self.auth.take() {
+            self.start_auth(auth).await;
+        }
         Ok(())
     }
 
@@ -882,6 +965,16 @@ where
         Err(ClientError::HelloRejected(hello_error))
     }
 
+    /// Tells the caller of [`ClientHandle::authenticate`] and returns the same error.
+    fn login_refused(&mut self, reason: String) -> ClientError {
+        if let Some(auth) = self.auth.take() {
+            let _ = auth
+                .reply
+                .send(Err(ClientError::AuthenticationFailed(reason.clone())));
+        }
+        ClientError::AuthenticationFailed(reason)
+    }
+
     /// Handles DISCONNECT message from server
     async fn handle_disconnect(&mut self, envelope: Envelope) -> Result<(), ClientError> {
         let disconnect: Disconnect = self.control_codec.decode(&envelope.payload).map_err(|e| {
@@ -893,6 +986,11 @@ where
             message = %disconnect.message,
             "DISCONNECT received from server"
         );
+
+        // AUTH_RESPONSE got lost or is late, but this message has the reason, too.
+        if self.auth.is_some() && disconnect.reason == DisconnectReason::AuthenticationFailed {
+            return Err(self.login_refused(disconnect.message));
+        }
 
         self.exit = Some(ClientExit::ServerDisconnect(disconnect));
         // Transition to Closed state
@@ -927,6 +1025,9 @@ where
             self.state
                 .transition_to(ConnectionState::Authorized)
                 .map_err(|e| ClientError::InvalidStateTransition(e.to_string()))?;
+            if let Some(auth) = self.auth.take() {
+                let _ = auth.reply.send(Ok(auth_response.session_id));
+            }
         } else {
             tracing::warn!(
                 error = ?auth_response.error_message,
@@ -938,11 +1039,10 @@ where
                 .transition_to(ConnectionState::Closed)
                 .map_err(|e| ClientError::InvalidStateTransition(e.to_string()))?;
 
-            return Err(ClientError::AuthenticationFailed(
-                auth_response
-                    .error_message
-                    .unwrap_or_else(|| "Unknown error".to_string()),
-            ));
+            let reason = auth_response
+                .error_message
+                .unwrap_or_else(|| "Unknown error".to_string());
+            return Err(self.login_refused(reason));
         }
 
         Ok(())
@@ -975,7 +1075,7 @@ where
 
         // Calculate round-trip time
         let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+            .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap()
             .as_millis() as u64;
         let rtt_ms = now.saturating_sub(pong.timestamp);
@@ -1092,19 +1192,29 @@ where
         } else {
             ReliabilityMode::Reliable
         };
-        let ttl = self.default_reliable_ttl();
-        self.send_message_with(message, mode, ttl).await
+        self.send_game(message, mode, None).await
     }
 
     /// Sends a game message with an explicit reliability mode and TTL.
     ///
     /// For reliable modes (with reliability enabled), the message is tracked for
-    /// retransmission until acknowledged or until `ttl` elapses.
+    /// retransmission until acknowledged. [`ReliabilityMode::Reliable`] gives up once
+    /// `ttl` elapses or [`ReliabilityConfig::max_retries`] is used up, whichever comes
+    /// first; other modes ignore both.
     pub async fn send_message_with<T: kudel_protocol::GameMessage>(
         &mut self,
         message: T,
         mode: ReliabilityMode,
         ttl: Duration,
+    ) -> Result<(), ClientError> {
+        self.send_game(message, mode, Some(ttl)).await
+    }
+
+    async fn send_game<T: kudel_protocol::GameMessage>(
+        &mut self,
+        message: T,
+        mode: ReliabilityMode,
+        ttl: Option<Duration>,
     ) -> Result<(), ClientError> {
         // Serialize message using game codec, then hand off to the shared,
         // non-generic send path (used by both the typed API and `ClientHandle`).
@@ -1123,15 +1233,14 @@ where
     /// the command channel). The reliability sequence number and tracking are
     /// applied by the `ReliableLink` transport decorator (if present); on an
     /// unwrapped WebSocket transport the `msg_id` here is what the server's replay
-    /// protection sees. `ttl` is carried on the wire only as the mode flags — the
-    /// link layer applies a per-mode default TTL.
+    /// protection sees. `ttl: None` leaves the choice to that decorator's config.
     async fn send_encoded(
         &mut self,
         route_id: u16,
         schema_hash: u64,
         payload: bytes::Bytes,
         mode: ReliabilityMode,
-        _ttl: Duration,
+        ttl: Option<Duration>,
     ) -> Result<(), ClientError> {
         // Apply compression (zero-cost: NoCompressor inlines to no-op)
         let payload = self.compressor.compress(&payload).map_err(|e| {
@@ -1157,7 +1266,7 @@ where
         let msg_id = self.msg_id_counter;
         self.msg_id_counter = self.msg_id_counter.wrapping_add(1);
 
-        let envelope = Envelope::new_simple(
+        let mut envelope = Envelope::new_simple(
             CURRENT_PROTOCOL_VERSION,
             self.game_codec.id(),
             schema_hash,
@@ -1166,6 +1275,7 @@ where
             flags,
             payload,
         );
+        envelope.ttl = ttl;
 
         self.outgoing_tx
             .send(envelope)
@@ -1190,8 +1300,7 @@ where
         &mut self,
         message: T,
     ) -> Result<(), ClientError> {
-        let ttl = self.default_reliable_ttl();
-        self.send_message_with(message, ReliabilityMode::ReliableOrdered, ttl)
+        self.send_game(message, ReliabilityMode::ReliableOrdered, None)
             .await
     }
 
@@ -1200,18 +1309,8 @@ where
         &mut self,
         message: T,
     ) -> Result<(), ClientError> {
-        let ttl = self.default_reliable_ttl();
-        self.send_message_with(message, ReliabilityMode::Unreliable, ttl)
+        self.send_game(message, ReliabilityMode::Unreliable, None)
             .await
-    }
-
-    /// Default TTL for reliable sends, from config (fallback 10s).
-    fn default_reliable_ttl(&self) -> Duration {
-        self.config
-            .reliability
-            .as_ref()
-            .map(|c| c.default_ttl)
-            .unwrap_or_else(|| Duration::from_secs(10))
     }
 
     /// Sends a control message (HELLO / AUTH). Over a reliable link it is sent
@@ -1253,10 +1352,12 @@ where
     }
 }
 
-/// Normal reasons for the native client loop to finish.
+/// Normal reasons for the client loop to finish.
 #[derive(Debug)]
 pub enum ClientExit {
     IncomingClosed,
+    /// The transport failed. Only [`Client::run_with`] can tell why.
+    TransportClosed(CloseReason),
     LocalDisconnect,
     ServerDisconnect(Disconnect),
 }
@@ -1282,8 +1383,14 @@ pub enum ClientError {
     #[error("Codec error: {0}")]
     CodecError(String),
 
+    #[error("The client stopped before the server answered")]
+    Stopped,
+
     #[error("HELLO handshake timeout")]
     HelloTimeout,
+
+    #[error("The server did not answer the login in time")]
+    AuthTimeout,
 
     #[error("Connection timeout - no messages received")]
     ConnectionTimeout,
@@ -1370,6 +1477,105 @@ mod tests {
         drop(incoming_tx);
 
         handle.await.unwrap();
+    }
+
+    fn control<T: serde::Serialize>(route: u16, message: &T) -> Envelope {
+        let payload = CodecType::from_id(1).unwrap().encode(message).unwrap();
+        Envelope::new_simple(1, 1, 0, route, 0, EnvelopeFlags::RELIABLE, payload)
+    }
+
+    type Login = tokio::task::JoinHandle<Result<Option<String>, ClientError>>;
+    type Running = tokio::task::JoinHandle<Result<ClientExit, ClientError>>;
+
+    /// A client that has sent AUTH_REQUEST. The test plays the server.
+    async fn logging_in() -> (
+        Running,
+        Login,
+        mpsc::Sender<Envelope>,
+        mpsc::Receiver<Envelope>,
+    ) {
+        let (incoming_tx, incoming_rx) = mpsc::channel(10);
+        let (outgoing_tx, mut outgoing_rx) = mpsc::channel(10);
+        let mut client = Client::new(incoming_rx, outgoing_tx);
+        client.connect().await.unwrap();
+        let handle = client.handle();
+        let client = tokio::spawn(client.run_until_closed());
+        let login = tokio::spawn(async move { handle.authenticate("mock", b"").await });
+        let hello_ok = HelloOk {
+            server_version: CURRENT_PROTOCOL_VERSION,
+            session_id: String::new(),
+            auth_required: true,
+            available_auth_methods: vec![],
+            reliability: false,
+        };
+        let hello_ok = control(routes::HELLO_OK, &hello_ok);
+        incoming_tx.send(hello_ok).await.unwrap();
+        while outgoing_rx.recv().await.unwrap().route_id != routes::AUTH_REQUEST {}
+        (client, login, incoming_tx, outgoing_rx)
+    }
+
+    /// The connection is alive, but the answer never comes.
+    #[tokio::test(start_paused = true)]
+    async fn login_without_an_answer_times_out() {
+        let (client, login, server, mut sent) = logging_in().await;
+        tokio::spawn(async move { while sent.recv().await.is_some() {} });
+        let pings = tokio::spawn(async move {
+            let ping = control(routes::PING, &Ping { timestamp: 1 });
+            while server.send(ping.clone()).await.is_ok() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        });
+        let start = Instant::now();
+        assert!(matches!(
+            login.await.unwrap(),
+            Err(ClientError::AuthTimeout)
+        ));
+        assert!(matches!(
+            client.await.unwrap(),
+            Err(ClientError::AuthTimeout)
+        ));
+        let waited = start.elapsed().as_secs();
+        assert!((15..=16).contains(&waited), "{waited}");
+        pings.await.unwrap();
+    }
+
+    /// Over UDP, AUTH_RESPONSE can get lost while DISCONNECT arrives.
+    #[tokio::test]
+    async fn disconnect_explains_a_refused_login() {
+        let (client, login, server, _sent) = logging_in().await;
+        let disconnect = Disconnect {
+            reason: DisconnectReason::AuthenticationFailed,
+            message: "wrong password".into(),
+        };
+        let disconnect = control(routes::DISCONNECT, &disconnect);
+        server.send(disconnect).await.unwrap();
+        for error in [
+            login.await.unwrap().unwrap_err(),
+            client.await.unwrap().unwrap_err(),
+        ] {
+            assert!(
+                matches!(&error, ClientError::AuthenticationFailed(why) if why == "wrong password"),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_server_is_noticed_after_login() {
+        let (client, login, server, mut sent) = logging_in().await;
+        let response = AuthResponse {
+            success: true,
+            session_id: None,
+            error_message: None,
+        };
+        let response = control(routes::AUTH_RESPONSE, &response);
+        server.send(response).await.unwrap();
+        assert!(login.await.unwrap().unwrap().is_none());
+        assert_eq!(sent.recv().await.unwrap().route_id, routes::PING);
+        assert!(matches!(
+            client.await.unwrap(),
+            Err(ClientError::ConnectionTimeout)
+        ));
     }
 }
 

@@ -19,10 +19,9 @@ use kudel_protocol::compression::NoCompressor;
 use kudel_protocol::encryption::NoEncryptor;
 use kudel_protocol::messages::DisconnectReason;
 use kudel_protocol::quic::QuicIdentity;
-use kudel_protocol::{
-    resume::ResumeSnapshot, CodecType, GameMessage, ReliabilityConfig, ReliabilityMode,
-};
+use kudel_protocol::{resume::ResumeSnapshot, CodecType, GameMessage, ReliabilityMode};
 use kudel_server::transport::quic::QuicServer;
+use kudel_server::transport::ServerTransport;
 use kudel_server::{GameEvent, Server, ServerConfig};
 use std::io::Write;
 use std::net::SocketAddr;
@@ -82,7 +81,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         guest_resume: Some(Default::default()),
         keepalive_interval: Duration::from_secs(1),
         connection_timeout: Duration::from_secs(3),
-        reliability: Some(ReliabilityConfig::default()),
         ..Default::default()
     };
     let mut server = Server::with_full_config(

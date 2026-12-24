@@ -19,7 +19,7 @@ quic = ["native", "kudel-protocol/quic", "quinn"]
 wasm = ["wasm-bindgen", "web-sys", "js-sys", "wasm-bindgen-futures"]
 
 [dependencies]
-kudel-protocol = { version = "0.1.0", path = "../protocol", default-features = false }
+kudel-protocol = { version = "0.2.0", path = "../protocol", default-features = false }
 thiserror = { workspace = true }
 bytes = { workspace = true }
 async-trait = { workspace = true }

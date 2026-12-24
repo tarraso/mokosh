@@ -17,8 +17,8 @@ default = []
 quic = ["kudel-protocol/quic", "quinn"]
 
 [dependencies]
-kudel-protocol = { version = "0.1.0", path = "../protocol" }
-kudel-client = { version = "0.1.0", path = "../client" }
+kudel-protocol = { version = "0.2.0", path = "../protocol", features = ["native"] }
+async-trait = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "macros", "net"] }
 thiserror = { workspace = true }
 bytes = { workspace = true }
@@ -30,3 +30,6 @@ tracing = { workspace = true }
 quinn = { workspace = true, optional = true }
 blake3.workspace = true
 getrandom.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

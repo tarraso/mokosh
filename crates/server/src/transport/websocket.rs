@@ -1,18 +1,21 @@
 //! WebSocket server transport.
 
 use super::admission::{SessionAdmissionLimiter, SessionRateLimitConfig};
+use super::ServerTransport;
+use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
-use kudel_protocol::messages::{routes, Disconnect, DisconnectReason};
+use kudel_protocol::messages::routes;
 use kudel_protocol::{
-    CodecType, Envelope, EnvelopeFlags, SessionEnvelope, SessionId, CURRENT_PROTOCOL_VERSION,
+    CloseReason, Envelope, PeerIdentity, ReliabilitySupport, SessionEnvelope, SessionId,
+    TransportCommand, TransportEvent,
 };
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::{protocol::WebSocketConfig, Message};
 use tokio_tungstenite::{accept_async_with_config, WebSocketStream};
@@ -59,6 +62,7 @@ impl Default for WebSocketServerConfig {
 pub struct WebSocketServer {
     addr: SocketAddr,
     config: WebSocketServerConfig,
+    ready: Option<oneshot::Sender<SocketAddr>>,
 }
 
 /// Routing entry of a live connection.
@@ -74,7 +78,15 @@ impl WebSocketServer {
         Self {
             addr,
             config: WebSocketServerConfig::default(),
+            ready: None,
         }
+    }
+
+    /// Reports the actual address once the server accepts connections. If it
+    /// cannot start, the sender is dropped.
+    pub fn with_ready(mut self, ready: oneshot::Sender<SocketAddr>) -> Self {
+        self.ready = Some(ready);
+        self
     }
 
     /// Overrides the connection limits.
@@ -82,17 +94,21 @@ impl WebSocketServer {
         self.config = config;
         self
     }
+}
+
+#[async_trait]
+impl ServerTransport for WebSocketServer {
+    type Error = WebSocketServerError;
 
     /// Runs the WebSocket server with multi-client session routing
     ///
     /// Each connection is assigned a unique session ID, and incoming/outgoing
     /// messages are tagged with it. Runs until the event loop drops its outgoing
     /// channel. Dropping the future closes every connection.
-    pub async fn run(
+    async fn run(
         self,
-        incoming_tx: mpsc::Sender<SessionEnvelope>,
-        mut outgoing_rx: mpsc::Receiver<SessionEnvelope>,
-        ready_tx: Option<tokio::sync::oneshot::Sender<()>>,
+        incoming_tx: mpsc::Sender<TransportEvent>,
+        mut outgoing_rx: mpsc::Receiver<TransportCommand>,
     ) -> Result<(), WebSocketServerError> {
         let listener = TcpListener::bind(self.addr)
             .await
@@ -101,8 +117,8 @@ impl WebSocketServer {
         tracing::info!(addr = %self.addr, "WebSocket server listening");
 
         // Signal that server is ready to accept connections
-        if let Some(tx) = ready_tx {
-            let _ = tx.send(());
+        if let Some(tx) = self.ready {
+            let _ = tx.send(listener.local_addr().unwrap_or(self.addr));
         }
 
         let config = Arc::new(self.config);
@@ -151,8 +167,14 @@ impl WebSocketServer {
                 }
 
                 message = outgoing_rx.recv() => {
-                    let Some(SessionEnvelope { session_id, envelope, .. }) = message else {
-                        break;
+                    let SessionEnvelope { session_id, envelope, .. } = match message {
+                        None => break,
+                        Some(TransportCommand::Send(message)) => message,
+                        Some(TransportCommand::Close(session_id)) => {
+                            // The connection sends what is queued, then ends.
+                            clients.remove(&session_id);
+                            continue;
+                        }
                     };
                     let Some(client) = clients.get(&session_id) else {
                         tracing::debug!(session = %session_id, "Cannot route envelope: not connected");
@@ -183,7 +205,7 @@ async fn serve(
     peer: SocketAddr,
     session_id: SessionId,
     config: &WebSocketServerConfig,
-    incoming_tx: mpsc::Sender<SessionEnvelope>,
+    incoming_tx: mpsc::Sender<TransportEvent>,
     outgoing_rx: mpsc::Receiver<Envelope>,
     overloaded: Arc<Notify>,
 ) {
@@ -206,38 +228,29 @@ async fn serve(
     };
     tracing::info!(%peer, session = %session_id, "WebSocket connection established");
 
+    let opened = TransportEvent::Opened {
+        session_id,
+        identity: PeerIdentity::Anonymous,
+        reliability: ReliabilitySupport::Off,
+    };
+    if incoming_tx.send(opened).await.is_err() {
+        return;
+    }
+
     let hello_deadline = tokio::time::Instant::now() + config.handshake_timeout;
     let reason = tokio::select! {
         () = bridge(ws, peer, session_id, hello_deadline, &incoming_tx, outgoing_rx) => {
-            DisconnectReason::ClientRequested
+            CloseReason::PeerLeft
         }
         () = overloaded.notified() => {
             tracing::info!(%peer, session = %session_id, "Disconnecting client: too slow");
-            DisconnectReason::Overloaded
+            CloseReason::Overloaded
         }
     };
 
-    // Tell the event loop the session is over. It ignores this if a DISCONNECT
-    // already ended the session.
-    let disconnect = Disconnect {
-        reason,
-        message: "Connection closed".to_string(),
-    };
-    let codec = CodecType::from_id(1).expect("JSON codec");
-    if let Ok(payload) = codec.encode(&disconnect) {
-        let envelope = Envelope::new_simple(
-            CURRENT_PROTOCOL_VERSION,
-            codec.id(),
-            0,
-            routes::DISCONNECT,
-            0,
-            EnvelopeFlags::RELIABLE,
-            payload,
-        );
-        let _ = incoming_tx
-            .send(SessionEnvelope::new(session_id, envelope))
-            .await;
-    }
+    let _ = incoming_tx
+        .send(TransportEvent::Closed { session_id, reason })
+        .await;
     tracing::info!(%peer, session = %session_id, "Client connection closed");
 }
 
@@ -247,21 +260,23 @@ async fn bridge(
     peer: SocketAddr,
     session_id: SessionId,
     hello_deadline: tokio::time::Instant,
-    incoming_tx: &mpsc::Sender<SessionEnvelope>,
+    incoming_tx: &mpsc::Sender<TransportEvent>,
     mut outgoing_rx: mpsc::Receiver<Envelope>,
 ) {
     let (mut ws_sender, mut ws_receiver) = ws.split();
     let mut greeted = false;
+    // Once the server is gone, only its last messages are left to send.
+    let mut server_gone = false;
 
     loop {
         tokio::select! {
-            msg = ws_receiver.next() => match msg {
+            msg = ws_receiver.next(), if !server_gone => match msg {
                 Some(Ok(Message::Binary(data))) => match Envelope::from_bytes(Bytes::from(data)) {
                     Ok(envelope) => {
                         greeted |= envelope.route_id == routes::HELLO;
                         let message = SessionEnvelope::new(session_id, envelope);
-                        if incoming_tx.send(message).await.is_err() {
-                            return;
+                        if incoming_tx.send(TransportEvent::Message(message)).await.is_err() {
+                            server_gone = true;
                         }
                     }
                     Err(error) => {
@@ -278,13 +293,9 @@ async fn bridge(
 
             envelope = outgoing_rx.recv() => {
                 let Some(envelope) = envelope else { return };
-                let last = envelope.route_id == routes::DISCONNECT;
                 let bytes = envelope.to_bytes();
                 if let Err(error) = ws_sender.send(Message::Binary(bytes.to_vec())).await {
                     tracing::debug!(%peer, %error, "Failed to send to client");
-                    return;
-                }
-                if last {
                     return;
                 }
             }
@@ -315,6 +326,7 @@ pub enum WebSocketServerError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::{CommandTx, EventRx};
     use bytes::Bytes;
     use kudel_protocol::EnvelopeFlags;
     use tokio_tungstenite::connect_async;
@@ -334,7 +346,7 @@ mod tests {
             drop(listener);
 
             let server = WebSocketServer::new(bound_addr);
-            let _ = server.run(incoming_tx, outgoing_rx, None).await;
+            let _ = server.run(incoming_tx, outgoing_rx).await;
         });
 
         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
@@ -345,7 +357,8 @@ mod tests {
     #[tokio::test]
     async fn test_server_receives_envelope() {
         let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let (incoming_tx, mut incoming_rx) = mpsc::channel(10);
+        let (incoming_tx, incoming_rx) = mpsc::channel(10);
+        let mut incoming_rx = EventRx(incoming_rx);
         let (_outgoing_tx, outgoing_rx) = mpsc::channel(10);
 
         let listener = TcpListener::bind(addr).await.unwrap();
@@ -355,7 +368,7 @@ mod tests {
         let server = WebSocketServer::new(bound_addr);
 
         let server_handle = tokio::spawn(async move {
-            let _ = server.run(incoming_tx, outgoing_rx, None).await;
+            let _ = server.run(incoming_tx, outgoing_rx).await;
         });
 
         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
@@ -403,7 +416,8 @@ mod tests {
     #[tokio::test]
     async fn test_server_handles_multiple_messages() {
         let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let (incoming_tx, mut incoming_rx) = mpsc::channel(10);
+        let (incoming_tx, incoming_rx) = mpsc::channel(10);
+        let mut incoming_rx = EventRx(incoming_rx);
         let (_outgoing_tx, outgoing_rx) = mpsc::channel(10);
 
         let listener = TcpListener::bind(addr).await.unwrap();
@@ -413,7 +427,7 @@ mod tests {
         let server = WebSocketServer::new(bound_addr);
 
         let server_handle = tokio::spawn(async move {
-            let _ = server.run(incoming_tx, outgoing_rx, None).await;
+            let _ = server.run(incoming_tx, outgoing_rx).await;
         });
 
         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
@@ -461,7 +475,8 @@ mod tests {
     #[tokio::test]
     async fn test_server_handles_invalid_envelope() {
         let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let (incoming_tx, mut incoming_rx) = mpsc::channel(10);
+        let (incoming_tx, incoming_rx) = mpsc::channel(10);
+        let mut incoming_rx = EventRx(incoming_rx);
         let (_outgoing_tx, outgoing_rx) = mpsc::channel(10);
 
         let listener = TcpListener::bind(addr).await.unwrap();
@@ -471,7 +486,7 @@ mod tests {
         let server = WebSocketServer::new(bound_addr);
 
         let server_handle = tokio::spawn(async move {
-            let _ = server.run(incoming_tx, outgoing_rx, None).await;
+            let _ = server.run(incoming_tx, outgoing_rx).await;
         });
 
         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
@@ -521,7 +536,8 @@ mod tests {
     #[tokio::test]
     async fn test_multiple_clients_connect() {
         let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let (incoming_tx, mut incoming_rx) = mpsc::channel(10);
+        let (incoming_tx, incoming_rx) = mpsc::channel(10);
+        let mut incoming_rx = EventRx(incoming_rx);
         let (_outgoing_tx, outgoing_rx) = mpsc::channel(10);
 
         let listener = TcpListener::bind(addr).await.unwrap();
@@ -531,7 +547,7 @@ mod tests {
         let server = WebSocketServer::new(bound_addr);
 
         let server_handle = tokio::spawn(async move {
-            let _ = server.run(incoming_tx, outgoing_rx, None).await;
+            let _ = server.run(incoming_tx, outgoing_rx).await;
         });
 
         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
@@ -612,8 +628,10 @@ mod tests {
     #[tokio::test]
     async fn test_message_routing_to_correct_client() {
         let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let (incoming_tx, mut incoming_rx) = mpsc::channel(10);
+        let (incoming_tx, incoming_rx) = mpsc::channel(10);
+        let mut incoming_rx = EventRx(incoming_rx);
         let (outgoing_tx, outgoing_rx) = mpsc::channel(10);
+        let outgoing_tx = CommandTx(outgoing_tx);
 
         let listener = TcpListener::bind(addr).await.unwrap();
         let bound_addr = listener.local_addr().unwrap();
@@ -622,7 +640,7 @@ mod tests {
         let server = WebSocketServer::new(bound_addr);
 
         let server_handle = tokio::spawn(async move {
-            let _ = server.run(incoming_tx, outgoing_rx, None).await;
+            let _ = server.run(incoming_tx, outgoing_rx).await;
         });
 
         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
@@ -700,6 +718,7 @@ mod tests {
         let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let (incoming_tx, _incoming_rx) = mpsc::channel(10);
         let (outgoing_tx, outgoing_rx) = mpsc::channel(10);
+        let outgoing_tx = CommandTx(outgoing_tx);
 
         let listener = TcpListener::bind(addr).await.unwrap();
         let bound_addr = listener.local_addr().unwrap();
@@ -708,7 +727,7 @@ mod tests {
         let server = WebSocketServer::new(bound_addr);
 
         let server_handle = tokio::spawn(async move {
-            let _ = server.run(incoming_tx, outgoing_rx, None).await;
+            let _ = server.run(incoming_tx, outgoing_rx).await;
         });
 
         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
@@ -751,8 +770,8 @@ mod tests {
 
     struct Host {
         url: String,
-        incoming: mpsc::Receiver<SessionEnvelope>,
-        outgoing: mpsc::Sender<SessionEnvelope>,
+        incoming: EventRx,
+        outgoing: CommandTx,
     }
 
     async fn host(config: WebSocketServerConfig) -> Host {
@@ -763,12 +782,12 @@ mod tests {
         let (outgoing, outgoing_rx) = mpsc::channel(1024);
         let (ready_tx, ready) = tokio::sync::oneshot::channel();
         let server = WebSocketServer::new(addr).with_config(config);
-        tokio::spawn(server.run(incoming_tx, outgoing_rx, Some(ready_tx)));
+        tokio::spawn(server.with_ready(ready_tx).run(incoming_tx, outgoing_rx));
         ready.await.unwrap();
         Host {
             url: format!("ws://{addr}"),
-            incoming,
-            outgoing,
+            incoming: EventRx(incoming),
+            outgoing: CommandTx(outgoing),
         }
     }
 
@@ -781,6 +800,22 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), self.incoming.recv())
                 .await
                 .unwrap()
+                .unwrap()
+        }
+
+        /// Waits until the transport reports the end of a connection.
+        async fn lost(&mut self) -> (SessionId, CloseReason) {
+            let wait = async {
+                loop {
+                    if let TransportEvent::Closed { session_id, reason } =
+                        self.incoming.0.recv().await.unwrap()
+                    {
+                        return (session_id, reason);
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), wait)
+                .await
                 .unwrap()
         }
 
@@ -827,10 +862,7 @@ mod tests {
                 .unwrap();
         }
         // New players can still join.
-        let lost = host.recv().await;
-        assert_eq!(lost.session_id, slow_id);
-        let reason: Disconnect = serde_json::from_slice(&lost.envelope.payload).unwrap();
-        assert_eq!(reason.reason, DisconnectReason::Overloaded);
+        assert_eq!(host.lost().await, (slow_id, CloseReason::Overloaded));
         host.join().await;
     }
 
@@ -879,9 +911,7 @@ mod tests {
         let (mut ws, session) = host.join().await;
         let _ = ws.send(Message::Binary(vec![0; 2000])).await;
         closed(ws).await;
-        let end = host.recv().await;
-        assert_eq!(end.session_id, session);
-        assert_eq!(end.envelope.route_id, routes::DISCONNECT);
+        assert_eq!(host.lost().await.0, session);
     }
 
     #[tokio::test]
