@@ -8,6 +8,7 @@ pub mod resume;
 #[cfg(test)]
 mod test_util;
 pub mod transport;
+use futures::FutureExt;
 use kudel_protocol::{open_payload, resume::*, PayloadError, PlayerId};
 use resume::Guests;
 
@@ -26,6 +27,7 @@ use kudel_protocol::{
     CURRENT_PROTOCOL_VERSION, MIN_PROTOCOL_VERSION,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
@@ -165,14 +167,11 @@ type Admission = Box<dyn FnMut(&PeerIdentity) -> Result<(), String> + Send>;
 
 /// A running [`AuthProvider`] call. It ends together with its session.
 #[derive(Debug)]
-struct AuthTask {
-    task: tokio::task::AbortHandle,
-    started: Instant,
-}
+struct AuthTask(tokio::task::AbortHandle);
 
 impl Drop for AuthTask {
     fn drop(&mut self) {
-        self.task.abort();
+        self.0.abort();
     }
 }
 
@@ -182,8 +181,8 @@ type AuthOutcome = (SessionId, kudel_protocol::Result<AuthResult>);
 /// Server configuration
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
-    /// Opt-in in-memory guest resume; accepted only over a transport that
-    /// encrypts and authenticates its traffic.
+    /// Opt-in in-memory guest resume over a protected, reliable connection.
+    /// A rejected resume closes the connection. Retry on a new connection.
     pub guest_resume: Option<resume::GuestResumeConfig>,
     /// Maximum concurrent clients. With guest resume, detached guests reserve
     /// this logical capacity and pending transports have a separate bounded cap.
@@ -611,6 +610,18 @@ where
         self.flush().await
     }
 
+    /// End this attempt without revoking a guest that can still be resumed.
+    fn reject_resume(&mut self, session: SessionId, error: ResumeError) -> Result<(), ServerError> {
+        self.send_reliable_control_message(session, routes::RESUME_ERROR, &error)?;
+        self.close_session(
+            session,
+            DisconnectReason::ProtocolError,
+            "Guest resume rejected".into(),
+            false,
+        );
+        Ok(())
+    }
+
     fn handle_resume_request(
         &mut self,
         session: SessionId,
@@ -622,21 +633,11 @@ where
             || !state.state.is_connected()
             || state.reliability != ReliabilitySupport::On
         {
-            return self.send_reliable_control_message(
-                session,
-                routes::RESUME_ERROR,
-                &ResumeError::Unsupported,
-            );
+            return self.reject_resume(session, ResumeError::Unsupported);
         }
         let request: ResumeRequest = match self.control_codec.decode(&envelope.payload) {
             Ok(request) => request,
-            Err(_) => {
-                return self.send_reliable_control_message(
-                    session,
-                    routes::RESUME_ERROR,
-                    &ResumeError::InvalidToken,
-                )
-            }
+            Err(_) => return self.reject_resume(session, ResumeError::InvalidToken),
         };
         let existed = request.player_id.is_some();
         let created_before = self.guests.len();
@@ -648,7 +649,7 @@ where
             .guests
             .bind(session, state.ordinal, request, max_guests, Instant::now())
         {
-            Err(error) => self.send_reliable_control_message(session, routes::RESUME_ERROR, &error),
+            Err(error) => self.reject_resume(session, error),
             Ok((reply, previous, snapshot_needed)) => {
                 let id = reply.player_id;
                 if let Some(old) = previous {
@@ -1013,26 +1014,6 @@ where
             if now.duration_since(peer.opened_at) > self.config.hello_timeout {
                 tracing::error!(session = %session_id, "HELLO handshake timeout");
                 sessions_to_remove.push((*session_id, "HELLO handshake timeout".to_string()));
-            }
-        }
-
-        // Covers a provider that panicked, too: it never answers.
-        let late: Vec<SessionId> =
-            self.sessions
-                .iter()
-                .filter(|(_, state)| {
-                    state.auth.as_ref().is_some_and(|auth| {
-                        now.duration_since(auth.started) > self.config.auth_timeout
-                    })
-                })
-                .map(|(id, _)| *id)
-                .collect();
-        for session_id in late {
-            let result = Ok(AuthResult::Failure {
-                error_message: "The authentication service does not answer".to_string(),
-            });
-            if let Err(error) = self.finish_auth(session_id, result) {
-                self.handle_session_error(session_id, error);
             }
         }
 
@@ -1466,26 +1447,18 @@ where
             state.reliability = ReliabilitySupport::On;
         }
 
+        // UDP may still be using bootstrap keys during HELLO. Check protection
+        // on RESUME_REQUEST, but reject an unsuitable delivery mode right away.
         if hello.guest_resume
-            && (!self
-                .config
-                .guest_resume
-                .as_ref()
-                .is_some_and(|cfg| cfg.valid())
+            && (!expected
+                || !self
+                    .config
+                    .guest_resume
+                    .as_ref()
+                    .is_some_and(|cfg| cfg.valid())
                 || self.config.auth_required)
         {
-            self.send_reliable_control_message(
-                session_id,
-                routes::RESUME_ERROR,
-                &ResumeError::Unsupported,
-            )?;
-            self.close_session(
-                session_id,
-                DisconnectReason::ProtocolError,
-                "This server does not keep players for resuming".to_string(),
-                true,
-            );
-            return Ok(());
+            return self.reject_resume(session_id, ResumeError::Unsupported);
         }
         let replaced = self.same_player(session_id, &self.sessions[&session_id].identity);
         if !hello.guest_resume && self.config.guest_resume.is_some() {
@@ -1723,18 +1696,33 @@ where
             .map_err(|e| ServerError::InvalidStateTransition(e.to_string()))?;
 
         let results = self.auth_tx.clone();
+        let started = tokio::time::Instant::now();
+        let limit = self.config.auth_timeout;
         let task = tokio::spawn(async move {
             let AuthRequest {
                 method,
                 credentials,
             } = auth_request;
-            let result = auth_provider.authenticate(&method, &credentials).await;
+            let check =
+                AssertUnwindSafe(async { auth_provider.authenticate(&method, &credentials).await })
+                    .catch_unwind();
+            let remaining = limit.saturating_sub(started.elapsed());
+            let result = match tokio::time::timeout(remaining, check).await {
+                // A provider can finish in a single poll that runs past the deadline.
+                Ok(Ok(result)) if started.elapsed() < limit => result,
+                Ok(Err(_)) => {
+                    tracing::error!(session = %session_id, "Authentication provider panicked");
+                    Ok(AuthResult::Failure {
+                        error_message: "Authentication service unavailable".into(),
+                    })
+                }
+                _ => Ok(AuthResult::Failure {
+                    error_message: "The authentication service does not answer".into(),
+                }),
+            };
             let _ = results.send((session_id, result));
         });
-        session_state.auth = Some(AuthTask {
-            task: task.abort_handle(),
-            started: Instant::now(),
-        });
+        session_state.auth = Some(AuthTask(task.abort_handle()));
         Ok(())
     }
 
@@ -2726,7 +2714,7 @@ mod tests {
         no_calls_left(&calls, 1).await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn hanging_authentication_frees_the_slot_in_time() {
         let (mut server, _tx, mut rx, session, calls) =
             hanging_auth(Duration::from_millis(10)).await;
@@ -2736,7 +2724,7 @@ mod tests {
                 server.tick().await.unwrap();
             }
         };
-        tokio::time::timeout(Duration::from_secs(5), rejected)
+        tokio::time::timeout(Duration::from_millis(50), rejected)
             .await
             .unwrap();
         assert_eq!(
@@ -2748,6 +2736,58 @@ mod tests {
         assert_eq!(disconnect.reason, DisconnectReason::AuthenticationFailed);
         assert!(matches!(rx.0.try_recv(), Ok(TransportCommand::Close(id)) if id == session));
         no_calls_left(&calls, 2).await;
+    }
+
+    struct LateSuccess;
+
+    #[async_trait::async_trait]
+    impl AuthProvider for LateSuccess {
+        async fn authenticate(&self, _: &str, _: &[u8]) -> kudel_protocol::Result<AuthResult> {
+            tokio::time::sleep(Duration::from_millis(75)).await;
+            Ok(AuthResult::Success {
+                session_id: "late".into(),
+            })
+        }
+
+        fn supported_methods(&self) -> Vec<String> {
+            vec!["slow".into()]
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_auth_success_cannot_authorize_before_the_next_periodic_tick() {
+        let (mut server, tx, mut rx) = create_test_server();
+        server.auth_provider = Some(Arc::new(LateSuccess));
+        server.config.auth_required = true;
+        server.config.auth_timeout = Duration::from_millis(10);
+        let session = SessionId::new_v4();
+        tick_with(&mut server, &tx, create_hello_envelope(session)).await;
+        assert_eq!(rx.try_recv().unwrap().envelope.route_id, routes::HELLO_OK);
+        let mut request = create_hello_envelope(session);
+        request.envelope.route_id = routes::AUTH_REQUEST;
+        request.envelope.payload = server
+            .control_codec
+            .encode(&AuthRequest {
+                method: "slow".into(),
+                credentials: vec![],
+            })
+            .unwrap();
+        tick_with(&mut server, &tx, request).await;
+        while rx.0.is_empty() {
+            server.tick().await.unwrap();
+        }
+        let reply = rx.try_recv().unwrap().envelope;
+        assert_eq!(reply.route_id, routes::AUTH_RESPONSE);
+        assert!(
+            !server
+                .control_codec
+                .decode::<AuthResponse>(&reply.payload)
+                .unwrap()
+                .success
+        );
+        assert_eq!(server.client_count(), 0);
+        assert_eq!(rx.try_recv().unwrap().envelope.route_id, routes::DISCONNECT);
+        assert!(matches!(rx.0.try_recv(), Ok(TransportCommand::Close(id)) if id == session));
     }
 
     #[tokio::test]

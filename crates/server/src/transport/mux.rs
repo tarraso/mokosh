@@ -11,6 +11,7 @@ use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinSet;
 
@@ -27,6 +28,8 @@ type OnFailure = Box<dyn FnMut(&str, &str) + Send>;
 ///
 /// A transport that hangs does not hold up the others either: its queue grows to a
 /// limit, and then players whose messages no longer fit are disconnected.
+/// On shutdown all transports share five seconds to send queued messages.
+/// Any transport still running after that is cancelled.
 ///
 /// Reliability is a property of a transport, not of the whole server: wrap UDP
 /// with [`ReliableServerLink`](super::ReliableServerLink) before adding it. Every
@@ -53,6 +56,9 @@ pub struct Mux {
 /// Messages that may wait for one transport. A working transport takes them almost
 /// at once, so this is about a second of traffic of a big server.
 const MAX_QUEUED: usize = 65_536;
+
+/// Allow the built-in transports to finish their own graceful shutdown.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 /// Commands on their way to one transport. Adding one never waits.
 struct Output {
@@ -225,9 +231,15 @@ impl ServerTransport for Mux {
             }
         }
 
-        // Every transport sends what it has queued and stops on its own.
         drop(outputs);
-        while tasks.join_next().await.is_some() {}
+        let drain = async { while tasks.join_next().await.is_some() {} };
+        if tokio::time::timeout(SHUTDOWN_GRACE, drain).await.is_err() {
+            tracing::warn!(
+                remaining = tasks.len(),
+                "Cancelling transports after shutdown timeout"
+            );
+            tasks.shutdown().await;
+        }
         Ok(())
     }
 }
@@ -308,4 +320,45 @@ pub enum MuxError {
     /// Every transport has stopped. Holds the last error, if there was one.
     #[error("no transport is left: {0}")]
     NoTransports(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::oneshot;
+
+    struct Stuck(oneshot::Sender<()>);
+
+    #[async_trait]
+    impl ServerTransport for Stuck {
+        type Error = std::convert::Infallible;
+
+        async fn run(
+            self,
+            _events: mpsc::Sender<TransportEvent>,
+            mut commands: mpsc::Receiver<TransportCommand>,
+        ) -> Result<(), Self::Error> {
+            let _until_cancelled = self.0;
+            assert!(commands.recv().await.is_none());
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_cancels_stuck_transports_after_one_shared_deadline() {
+        let (a, done_a) = oneshot::channel();
+        let (b, done_b) = oneshot::channel();
+        let (events, commands, task) = Mux::new().with("a", Stuck(a)).with("b", Stuck(b)).start();
+        let start = tokio::time::Instant::now();
+        drop(events);
+        drop(commands);
+        tokio::time::timeout(SHUTDOWN_GRACE + Duration::from_secs(1), task)
+            .await
+            .expect("Mux did not stop")
+            .unwrap()
+            .unwrap();
+        assert!(start.elapsed() >= SHUTDOWN_GRACE);
+        assert!(done_a.await.is_err());
+        assert!(done_b.await.is_err());
+    }
 }

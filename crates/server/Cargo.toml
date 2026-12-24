@@ -30,3 +30,6 @@ tracing = { workspace = true }
 quinn = { workspace = true, optional = true }
 blake3.workspace = true
 getrandom.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

@@ -812,6 +812,10 @@ impl ReliablePipe {
     /// Feeds an inbound envelope through the appropriate channel's receiver
     /// (dedup / ordering). Channel is chosen by `env.route_id`.
     pub fn process_incoming(&mut self, env: Envelope, now: MonoMillisecond) -> ReceiveOutcome {
+        // SKIP is a control route, but its sequence belongs to the game channel.
+        if env.route_id == routes::SKIP {
+            return self.state.game.receiver.on_skip(env.msg_id, now);
+        }
         let channel = if Self::is_control(env.route_id) {
             &mut self.state.control
         } else {
@@ -853,15 +857,10 @@ impl ReliablePipe {
     pub fn handle_incoming(&mut self, env: Envelope, now: MonoMillisecond) -> Inbound {
         let is_control = Self::is_control(env.route_id);
         let sequenced = env.flags.contains(EnvelopeFlags::SEQUENCED);
-        let outcome = if env.route_id == routes::SKIP {
-            // Only game messages are ever given up on.
-            self.state.game.receiver.on_skip(env.msg_id, now)
-        } else if is_control && !sequenced {
+        if is_control && !sequenced && env.route_id != routes::SKIP {
             return Inbound::Deliver(vec![env]);
-        } else {
-            self.process_incoming(env, now)
-        };
-        match outcome {
+        }
+        match self.process_incoming(env, now) {
             ReceiveOutcome::Deliver(e) => Inbound::Deliver(vec![e]),
             ReceiveOutcome::DeliverMany(es) => Inbound::Deliver(es),
             ReceiveOutcome::Drop | ReceiveOutcome::DropDuplicate => Inbound::Consumed,
@@ -952,7 +951,7 @@ impl SessionPipe {
         }
     }
 
-    /// Feeds an inbound reliable/sequenced envelope through the state machine.
+    /// Feeds an inbound reliable/sequenced envelope or SKIP through the state machine.
     /// For a pass-through pipe there is no dedup/ordering, so the envelope is
     /// delivered as-is (callers gate this on [`is_reliable`](Self::is_reliable)
     /// and apply their own handling for the pass-through case).
@@ -1750,6 +1749,29 @@ mod tests {
             }
             assert_eq!(a.state.game.sender.outstanding_len(), 0, "seed {seed}");
         }
+    }
+
+    #[test]
+    fn session_pipe_acknowledges_skip_and_releases_ordered_messages_once() {
+        let mut sender = pipe();
+        let mut receiver = SessionPipe::reliable(cfg());
+        send(&mut sender, RELIABLE, 10, 0); // lost
+        let second = send(&mut sender, ORDERED, 1000, 0);
+        assert!(matches!(
+            receiver.process_incoming(second, t(1)),
+            ReceiveOutcome::Drop
+        ));
+        let skip = sender.tick(t(10)).retransmits.remove(0);
+        assert_eq!(skip.route_id, routes::SKIP);
+        assert!(matches!(
+            receiver.process_incoming(skip.clone(), t(11)),
+            ReceiveOutcome::Deliver(e) if e.route_id == 100 && e.msg_id == 2
+        ));
+        assert!(matches!(
+            receiver.process_incoming(skip, t(12)),
+            ReceiveOutcome::Drop
+        ));
+        assert_eq!(receiver.tick(t(100)).acks, [ack(2, 0)]);
     }
 
     #[test]

@@ -208,18 +208,55 @@ async fn snapshot_gate_blocks_game_and_late_owner_cleanup() {
 }
 
 #[tokio::test]
+async fn resume_without_reliability_is_rejected_before_taking_a_slot() {
+    let (mut s, mut out) = server(config());
+    let id = SessionId::new_v4();
+    s.handle_transport_event(TransportEvent::Opened {
+        session_id: id,
+        identity: PeerIdentity::Anonymous,
+        reliability: ReliabilitySupport::Off,
+    });
+    s.deliver(packet(
+        id,
+        routes::HELLO,
+        Hello {
+            guest_resume: true,
+            protocol_version: CURRENT_PROTOCOL_VERSION,
+            min_protocol_version: MIN_PROTOCOL_VERSION,
+            codec_id: 1,
+            schema_hash: 0,
+            reliability: false,
+        },
+        true,
+    ))
+    .await
+    .unwrap();
+    let reply = out.try_recv().unwrap().envelope;
+    assert_eq!(reply.route_id, routes::RESUME_ERROR);
+    assert_eq!(
+        s.control_codec
+            .decode::<ResumeError>(&reply.payload)
+            .unwrap(),
+        ResumeError::Unsupported
+    );
+    assert_eq!(
+        out.try_recv().unwrap().envelope.route_id,
+        routes::DISCONNECT
+    );
+    assert!(matches!(out.0.try_recv(), Ok(TransportCommand::Close(closed)) if closed == id));
+    assert_eq!(s.client_count(), 0);
+    assert!(s.event_rx.try_recv().is_err());
+    let next = SessionId::new_v4();
+    hello(&mut s, next, true).await;
+    assert_eq!(s.get_active_sessions(), [next]);
+}
+
+#[tokio::test]
 async fn plaintext_and_disabled_resume_fail_closed_and_pending_is_bounded() {
     let (mut s, mut out) = server(config());
     let id = SessionId::new_v4();
     hello(&mut s, id, false).await;
-    // Wire ENCRYPTED flags are no evidence of authenticated UDP.
-    let mut request = packet(id, routes::RESUME_REQUEST, initial(1), false);
-    request.envelope.flags |= EnvelopeFlags::ENCRYPTED;
-    s.deliver(request).await.unwrap();
-    assert_eq!(
-        response::<ResumeError>(&mut out, routes::RESUME_ERROR).await,
-        ResumeError::Unsupported
-    );
+    // A handshake still in progress counts against the pending limit.
     let other = SessionId::new_v4();
     hello(&mut s, other, true).await;
     assert!(!s.sessions.contains_key(&other));
@@ -229,6 +266,23 @@ async fn plaintext_and_disabled_resume_fail_closed_and_pending_is_bounded() {
             .reason,
         ErrorReason::ServerFull
     );
+    // Wire ENCRYPTED flags are no evidence of authenticated UDP.
+    let mut request = packet(id, routes::RESUME_REQUEST, initial(1), false);
+    request.envelope.flags |= EnvelopeFlags::ENCRYPTED;
+    s.deliver(request).await.unwrap();
+    assert_eq!(
+        response::<ResumeError>(&mut out, routes::RESUME_ERROR).await,
+        ResumeError::Unsupported
+    );
+    assert_eq!(s.client_count(), 0);
+    assert_eq!(
+        out.try_recv().unwrap().envelope.route_id,
+        routes::DISCONNECT
+    );
+    assert!(matches!(out.0.try_recv(), Ok(TransportCommand::Close(closed)) if closed == id));
+    let next = SessionId::new_v4();
+    hello(&mut s, next, true).await;
+    assert_eq!(s.get_active_sessions(), [next]);
     let (mut s, mut out) = server(ServerConfig::default());
     hello(&mut s, SessionId::new_v4(), true).await;
     assert_eq!(
@@ -250,6 +304,9 @@ async fn malformed_resume_and_oversized_snapshot_do_not_create_or_ready_guest() 
         ResumeError::InvalidToken
     );
     assert_eq!(s.guests.len(), 0);
+    assert_eq!(s.client_count(), 0);
+    let id = SessionId::new_v4();
+    hello(&mut s, id, true).await;
     s.deliver(packet(id, routes::RESUME_REQUEST, initial(1), true))
         .await
         .unwrap();
@@ -293,8 +350,11 @@ async fn detached_guest_occupies_capacity_but_can_resume_at_full_capacity() {
         response::<ResumeError>(&mut out, routes::RESUME_ERROR).await,
         ResumeError::Capacity
     );
+    assert_eq!(s.client_count(), 0);
+    let retry = SessionId::new_v4();
+    hello(&mut s, retry, true).await;
     s.deliver(packet(
-        other,
+        retry,
         routes::RESUME_REQUEST,
         ResumeRequest {
             player_id: Some(accepted.player_id),
